@@ -1,0 +1,162 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows (x86_64 portable)
+    runs-on: windows-latest
+    env:
+      # Statically link the MSVC C runtime so the .exe runs without VC++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build portable release binary
+        run: cargo build --release --locked
+
+      - name: Package artifact and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\screen_tools.exe dist\screen_tools-windows-x86_64.exe -Force
+          $hash = (Get-FileHash -Algorithm SHA256 dist\screen_tools-windows-x86_64.exe).Hash.ToLower()
+          "$hash  screen_tools-windows-x86_64.exe" | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-tools-windows
+          path: dist/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Cross-platform jobs (macOS, Ubuntu, Rocky Linux) are pre-configured below
+  # and intentionally disabled until ScreenTools implements non-Windows backends.
+  # Currently the crate depends unconditionally on Windows-only Win32, Direct2D,
+  # DirectWrite, DirectComposition, DXGI, and D3D11 APIs (`windows = "0.58"`).
+  #
+  # Once platform backends are added, uncomment these jobs and add them to
+  # `release.needs` (and merge their SHA256 lines before publishing).
+  # ---------------------------------------------------------------------------
+  #
+  # build-macos:
+  #   name: Build macOS (universal portable)
+  #   runs-on: macos-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: dtolnay/rust-toolchain@stable
+  #       with:
+  #         targets: aarch64-apple-darwin,x86_64-apple-darwin
+  #     - uses: Swatinem/rust-cache@v2
+  #     - run: cargo build --release --locked --target aarch64-apple-darwin
+  #     - run: cargo build --release --locked --target x86_64-apple-darwin
+  #     - run: |
+  #         mkdir -p dist
+  #         lipo -create \
+  #           target/aarch64-apple-darwin/release/screen_tools \
+  #           target/x86_64-apple-darwin/release/screen_tools \
+  #           -output dist/screen_tools-macos-universal
+  #         chmod +x dist/screen_tools-macos-universal
+  #         shasum -a 256 dist/screen_tools-macos-universal | sed 's|dist/||' > dist/SHA256SUMS-macos.txt
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: screen-tools-macos
+  #         path: dist/*
+  #
+  # build-ubuntu:
+  #   name: Build Ubuntu (x86_64)
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: dtolnay/rust-toolchain@stable
+  #     - uses: Swatinem/rust-cache@v2
+  #     - run: cargo build --release --locked
+  #     - run: |
+  #         mkdir -p dist
+  #         cp target/release/screen_tools dist/screen_tools-ubuntu-x86_64
+  #         chmod +x dist/screen_tools-ubuntu-x86_64
+  #         sha256sum dist/screen_tools-ubuntu-x86_64 | sed 's|dist/||' > dist/SHA256SUMS-ubuntu.txt
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: screen-tools-ubuntu
+  #         path: dist/*
+  #
+  # build-rocky-linux:
+  #   name: Build Rocky Linux 9 (x86_64)
+  #   runs-on: ubuntu-latest
+  #   container:
+  #     image: rockylinux:9
+  #   steps:
+  #     - run: dnf -y install gcc gcc-c++ make pkgconfig curl git && dnf clean all
+  #     - uses: actions/checkout@v4
+  #     - uses: dtolnay/rust-toolchain@stable
+  #     - uses: Swatinem/rust-cache@v2
+  #     - run: cargo build --release --locked
+  #     - run: |
+  #         mkdir -p dist
+  #         cp target/release/screen_tools dist/screen_tools-rockylinux9-x86_64
+  #         chmod +x dist/screen_tools-rockylinux9-x86_64
+  #         sha256sum dist/screen_tools-rockylinux9-x86_64 | sed 's|dist/||' > dist/SHA256SUMS-rocky.txt
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: screen-tools-rocky-linux
+  #         path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          awk -v tag="## [${TAG}]" '
+            index($0, tag) == 1 { capture=1; next }
+            /^## \[/ && capture { exit }
+            capture { print }
+          ' CHANGELOG.md > release_notes.md
+          if [ ! -s release_notes.md ]; then
+            echo "Release ${TAG}" > release_notes.md
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: release_notes.md
+          files: release-assets/*
+          draft: false
+          prerelease: false

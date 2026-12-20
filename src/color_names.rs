@@ -1,4 +1,4 @@
-/// Human-readable color naming algorithm using weighted perceptual RGB distance
+//! Human-readable color naming algorithm using weighted perceptual RGB distance
 
 pub struct NamedColor {
     pub name: &'static str,
@@ -58,6 +58,11 @@ pub fn find_nearest_named_color(c: [f32; 3]) -> &'static NamedColor {
     }
 
     best_entry
+}
+
+/// Returns the plain color name without emoji decorators (used in settings UI headings).
+pub fn get_color_name(c: [f32; 3]) -> &'static str {
+    find_nearest_named_color(c).name
 }
 
 /// Formats a human-readable display string with emoji: "🔴 Red", "🌐 Sky Blue", etc.

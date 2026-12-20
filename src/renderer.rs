@@ -4,7 +4,9 @@ use crate::annotation::{
 use crate::config::{AppConfig, HighlighterConfig, LaserConfig, OsdConfig};
 use crate::geometry::Point2D;
 use crate::keystroke::KeyDisplayToken;
+use crate::ui_theme::{self, BrushCache};
 
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use windows::core::*;
@@ -61,6 +63,7 @@ pub fn enumerate_monitors() -> Vec<MonitorInfoEntry> {
     entries
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_osd_origin(
     mon_left: f32,
     mon_top: f32,
@@ -119,9 +122,12 @@ pub struct D2DRenderer {
 
     text_format_osd: IDWriteTextFormat,
     osd_font_size: f32,
+    osd_width_cache: HashMap<String, f32>,
     text_format_emoji: IDWriteTextFormat,
     text_format_toolbar: IDWriteTextFormat,
     text_format_toolbar_small: IDWriteTextFormat,
+    text_format_toolbar_value: IDWriteTextFormat,
+    brush_cache: BrushCache,
     pub round_stroke_style: ID2D1StrokeStyle,
     pub dotted_stroke_style: ID2D1StrokeStyle,
     cached_dash_length: f32,
@@ -272,6 +278,17 @@ impl D2DRenderer {
                 w!("en-US"),
             )?;
 
+            let text_format_toolbar_value = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                10.0,
+                w!("en-US"),
+            )?;
+            let _ = text_format_toolbar_value.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+
             // 4. DXGI SwapChain for DirectComposition
             let dxgi_adapter: IDXGIAdapter = dxgi_device.GetAdapter()?;
             let dxgi_factory: IDXGIFactory2 = dxgi_adapter.GetParent()?;
@@ -330,9 +347,12 @@ impl D2DRenderer {
                 _dcomp_target: dcomp_target,
                 text_format_osd,
                 osd_font_size: 26.0,
+                osd_width_cache: HashMap::with_capacity(16),
                 text_format_emoji,
                 text_format_toolbar,
                 text_format_toolbar_small,
+                text_format_toolbar_value,
+                brush_cache: BrushCache::new(),
                 round_stroke_style,
                 dotted_stroke_style,
                 cached_dash_length: 3.0,
@@ -423,7 +443,7 @@ impl D2DRenderer {
                     if captured {
                         let byte_len = (self._width as usize) * (self._height as usize) * 4;
                         let buf = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, byte_len);
-                        for px in buf.chunks_exact_mut(4) {
+                        for px in buf.as_chunks_mut::<4>().0 {
                             px[3] = 255;
                         }
 
@@ -821,31 +841,41 @@ impl D2DRenderer {
             let row_byte_len = (right - left) as usize * 4;
             let start_col_byte = left as usize * 4;
 
-            let mut changed = force || !self.has_live_rect_covering(rect);
+            let mut dirty_top: Option<u32> = None;
+            let mut dirty_bottom: u32 = top;
+            let force_upload = force || !self.has_live_rect_covering(rect);
             for row in top as usize..bottom as usize {
                 let row_off = row * total_w * 4 + start_col_byte;
                 let src_row = &mut bits[row_off..row_off + row_byte_len];
-                for px in src_row.chunks_exact_mut(4) {
+                for px in src_row.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
                 let dst_row = &mut self.live_shadow_buf[row_off..row_off + row_byte_len];
                 if src_row != dst_row {
-                    changed = true;
+                    let r = row as u32;
+                    dirty_top = Some(dirty_top.map_or(r, |dt| dt.min(r)));
+                    dirty_bottom = dirty_bottom.max(r);
                     dst_row.copy_from_slice(src_row);
                 }
             }
 
-            if !changed {
+            if !force_upload && dirty_top.is_none() {
                 return false;
             }
+
+            let (up_top, up_bottom) = if force_upload {
+                (top, bottom)
+            } else {
+                (dirty_top.unwrap_or(top), (dirty_bottom + 1).min(bottom))
+            };
 
             if !self.has_live_rect_covering(cap_rect) || self.live_last_rect.is_none() {
                 self.live_last_rect = Some(cap_rect);
             }
             if let Some(ref live_bmp) = self.live_source_bitmap {
-                let dest_u = D2D_RECT_U { left, top, right, bottom };
+                let dest_u = D2D_RECT_U { left, top: up_top, right, bottom: up_bottom };
                 let src_ptr = (self.live_bits as *const u8)
-                    .add(top as usize * total_w * 4 + start_col_byte)
+                    .add(up_top as usize * total_w * 4 + start_col_byte)
                     as *const core::ffi::c_void;
                 let _ = live_bmp.CopyFromMemory(Some(&dest_u), src_ptr, self._width * 4);
             }
@@ -925,6 +955,7 @@ impl D2DRenderer {
     }
 
     /// Render full frame with Direct2D
+    #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         cursor_screen: Point2D,
@@ -933,7 +964,7 @@ impl D2DRenderer {
         annotation_mgr: &AnnotationManager,
         active_tool: ActiveTool,
         is_drawing_mode: bool,
-        toolbar: &crate::toolbar::DrawingToolbar,
+        toolbar: &mut crate::toolbar::DrawingToolbar,
         osd_tokens: &[KeyDisplayToken],
     ) -> Result<()> {
         let cursor_client = self.screen_to_client(cursor_screen);
@@ -1043,13 +1074,13 @@ impl D2DRenderer {
                         radiusX: 4.0,
                         radiusY: 4.0,
                     };
-                    let box_border = self.render_target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F { r: 0.35, g: 0.65, b: 1.0, a: 0.85 },
-                        None,
+                    let box_border = self.brush_cache.get(
+                        &self.render_target,
+                        ui_theme::theme_palette(&config.ui_theme).accent_border,
                     )?;
-                    let box_bg = self.render_target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F { r: 0.1, g: 0.12, b: 0.18, a: 0.35 },
-                        None,
+                    let box_bg = self.brush_cache.get(
+                        &self.render_target,
+                        ui_theme::rgba(0.07, 0.09, 0.12, 0.42),
                     )?;
                     self.d2d_context.FillRoundedRectangle(&box_rect, &box_bg);
                     self.d2d_context.DrawRoundedRectangle(&box_rect, &box_border, 1.0, Some(&self.dotted_stroke_style));
@@ -1060,9 +1091,9 @@ impl D2DRenderer {
                     let blink = (start.elapsed().as_millis() % 1000) < 500;
                     if blink {
                         let caret_x = text_input.pos.x + approx_w + 3.0;
-                        let caret_brush = self.render_target.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 },
-                            None,
+                        let caret_brush = self.brush_cache.get(
+                            &self.render_target,
+                            ui_theme::rgba(1.0, 1.0, 1.0, 0.95),
                         )?;
                         self.d2d_context.DrawLine(
                             D2D_POINT_2F { x: caret_x, y: text_input.pos.y + 2.0 },
@@ -1319,50 +1350,32 @@ impl D2DRenderer {
                         radiusY: radius,
                     };
                     if config.annotation.invert_color {
-                        let dark_brush = self.render_target.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.11, a: stroke_op },
-                            None,
+                        let factory_base: ID2D1Factory = self.d2d_factory.clone().into();
+                        ui_theme::draw_invert_symbol(
+                            &self.render_target,
+                            &factory_base,
+                            &mut self.brush_cache,
+                            cursor_client.x,
+                            cursor_client.y,
+                            radius,
+                            stroke_op,
                         )?;
-                        let light_brush = self.render_target.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 0.98, g: 0.98, b: 1.0, a: stroke_op },
-                            None,
-                        )?;
-                        self.d2d_context.FillEllipse(&dot_ellipse, &dark_brush);
-                        let diag = radius * std::f32::consts::FRAC_1_SQRT_2;
-                        if let Ok(path) = self.d2d_factory.CreatePathGeometry() {
-                            if let Ok(sink) = path.Open() {
-                                sink.BeginFigure(
-                                    D2D_POINT_2F { x: cursor_client.x - diag, y: cursor_client.y + diag },
-                                    D2D1_FIGURE_BEGIN_FILLED,
-                                );
-                                sink.AddArc(&D2D1_ARC_SEGMENT {
-                                    point: D2D_POINT_2F { x: cursor_client.x + diag, y: cursor_client.y - diag },
-                                    size: D2D_SIZE_F { width: radius, height: radius },
-                                    rotationAngle: 0.0,
-                                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                                    arcSize: D2D1_ARC_SIZE_SMALL,
-                                });
-                                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                                let _ = sink.Close();
-                                self.d2d_context.FillGeometry(&path, &light_brush, None);
-                            }
-                        }
                     } else {
-                        let dot_fill_brush = self.render_target.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: stroke_col[0], g: stroke_col[1], b: stroke_col[2], a: stroke_op },
-                            None,
+                        let dot_fill_brush = self.brush_cache.get(
+                            &self.render_target,
+                            ui_theme::rgba(stroke_col[0], stroke_col[1], stroke_col[2], stroke_op),
                         )?;
                         self.d2d_context.FillEllipse(&dot_ellipse, &dot_fill_brush);
                     }
 
                     // 2. High-contrast dual outline (dark shadow + bright rim)
-                    let shadow_brush = self.render_target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.65 },
-                        None,
+                    let shadow_brush = self.brush_cache.get(
+                        &self.render_target,
+                        ui_theme::rgba(0.0, 0.0, 0.0, 0.65),
                     )?;
-                    let rim_brush = self.render_target.CreateSolidColorBrush(
-                        &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.85 },
-                        None,
+                    let rim_brush = self.brush_cache.get(
+                        &self.render_target,
+                        ui_theme::rgba(1.0, 1.0, 1.0, 0.85),
                     )?;
                     let outer_ellipse = D2D1_ELLIPSE {
                         point: D2D_POINT_2F { x: cursor_client.x, y: cursor_client.y },
@@ -1385,9 +1398,9 @@ impl D2DRenderer {
                             radiusX: radius + config.annotation.stroke_softness.clamp(0.0, 1.0) * 14.0,
                             radiusY: radius + config.annotation.stroke_softness.clamp(0.0, 1.0) * 14.0,
                         };
-                        let halo_brush = self.render_target.CreateSolidColorBrush(
-                            &D2D1_COLOR_F { r: 0.78, g: 0.88, b: 1.0, a: 0.35 },
-                            None,
+                        let halo_brush = self.brush_cache.get(
+                            &self.render_target,
+                            ui_theme::rgba(0.78, 0.88, 1.0, 0.35),
                         )?;
                         self.d2d_context.DrawEllipse(&soft_halo, &halo_brush, 1.0, Some(&self.dotted_stroke_style));
                     }
@@ -1396,17 +1409,21 @@ impl D2DRenderer {
 
             // 6. Floating Drawing Control Panel (Rendered on top of all drawings)
             if is_drawing_mode && config.annotation.show_toolbar {
-                let _ = toolbar.render(
-                    &self.render_target,
-                    &self.text_format_toolbar,
-                    &self.text_format_toolbar_small,
-                    &self.text_format_emoji,
+                let factory_base: ID2D1Factory = self.d2d_factory.clone().into();
+                let _ = toolbar.render(crate::toolbar::ToolbarRenderContext {
+                    rt: &self.render_target,
+                    factory: &factory_base,
+                    round_stroke: &self.round_stroke_style,
+                    text_format_ui: &self.text_format_toolbar,
+                    text_format_small: &self.text_format_toolbar_small,
+                    text_format_value: &self.text_format_toolbar_value,
+                    text_format_emoji: &self.text_format_emoji,
                     config,
                     active_tool,
-                    annotation_mgr.can_undo(),
-                    annotation_mgr.can_redo(),
-                    annotation_mgr.annotations_hidden,
-                );
+                    can_undo: annotation_mgr.can_undo(),
+                    can_redo: annotation_mgr.can_redo(),
+                    annotations_hidden: annotation_mgr.annotations_hidden,
+                });
             }
 
             // 7. Keystroke OSD Badges
@@ -2424,6 +2441,7 @@ impl D2DRenderer {
                 let _ = tf.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
                 self.text_format_osd = tf;
                 self.osd_font_size = clamped_font_size;
+                self.osd_width_cache.clear();
             }
         }
 
@@ -2478,26 +2496,28 @@ impl D2DRenderer {
         let padding_h = (clamped_font_size * 0.78).max(14.0);
         let badge_spacing = 10.0;
 
-        // Calculate layout for active tokens
+        // Calculate layout for active tokens (cached to avoid recreating IDWriteTextLayout while fading)
         let mut total_width = 0.0f32;
-        let mut badge_widths = Vec::new();
+        let mut badge_widths = Vec::with_capacity(tokens.len());
 
         for token in tokens {
-            let wide: Vec<u16> = token.text.encode_utf16().collect();
-            let text_layout = self.dwrite_factory.CreateTextLayout(
-                &wide,
-                &self.text_format_osd,
-                800.0,
-                120.0,
-            ).ok();
-
-            let mut w = 60.0;
-            if let Some(tl) = text_layout {
-                let mut metrics = DWRITE_TEXT_METRICS::default();
-                if tl.GetMetrics(&mut metrics).is_ok() {
-                    w = (metrics.width + padding_h * 2.0).max(50.0);
+            let w = if let Some(&cached_w) = self.osd_width_cache.get(&token.text) {
+                cached_w
+            } else {
+                let wide: Vec<u16> = token.text.encode_utf16().collect();
+                let mut measured = 60.0;
+                if let Ok(tl) = self.dwrite_factory.CreateTextLayout(&wide, &self.text_format_osd, 800.0, 120.0) {
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    if tl.GetMetrics(&mut metrics).is_ok() {
+                        measured = (metrics.width + padding_h * 2.0).max(50.0);
+                    }
                 }
-            }
+                if self.osd_width_cache.len() > 64 {
+                    self.osd_width_cache.clear();
+                }
+                self.osd_width_cache.insert(token.text.clone(), measured);
+                measured
+            };
             badge_widths.push(w);
             total_width += w + badge_spacing;
         }
@@ -2560,39 +2580,29 @@ impl D2DRenderer {
                     None,
                 );
             } else {
-                let bg_brush = self.render_target.CreateSolidColorBrush(
-                    &D2D1_COLOR_F {
-                        r: config.bg_color[0],
-                        g: config.bg_color[1],
-                        b: config.bg_color[2],
-                        a: config.bg_color[3] * alpha,
-                    },
-                    None,
+                let bg_brush = self.brush_cache.get(
+                    &self.render_target,
+                    ui_theme::rgba(
+                        config.bg_color[0],
+                        config.bg_color[1],
+                        config.bg_color[2],
+                        config.bg_color[3] * alpha,
+                    ),
                 )?;
                 self.d2d_context.FillRoundedRectangle(&rounded, &bg_brush);
             }
 
-            // Outline / Drop glow
-            let border_brush = self.render_target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: border_col[0],
-                    g: border_col[1],
-                    b: border_col[2],
-                    a: border_col[3] * alpha,
-                },
-                None,
+            // Outline
+            let border_brush = self.brush_cache.get(
+                &self.render_target,
+                ui_theme::rgba(border_col[0], border_col[1], border_col[2], border_col[3] * alpha),
             )?;
             self.d2d_context.DrawRoundedRectangle(&rounded, &border_brush, 1.5, None);
 
             // Text
-            let text_brush = self.render_target.CreateSolidColorBrush(
-                &D2D1_COLOR_F {
-                    r: text_rgb[0],
-                    g: text_rgb[1],
-                    b: text_rgb[2],
-                    a: config.fg_color[3] * alpha,
-                },
-                None,
+            let text_brush = self.brush_cache.get(
+                &self.render_target,
+                ui_theme::rgba(text_rgb[0], text_rgb[1], text_rgb[2], config.fg_color[3] * alpha),
             )?;
 
             let wide_text: Vec<u16> = token.text.encode_utf16().collect();

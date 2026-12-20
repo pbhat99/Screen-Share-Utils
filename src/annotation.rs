@@ -647,6 +647,7 @@ impl AnnotationManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_drawing(
         &mut self,
         tool: ActiveTool,
@@ -813,7 +814,7 @@ impl AnnotationManager {
                         let angle = dy.atan2(dx);
                         let snapped = (angle / (std::f32::consts::PI / 4.0)).round() * (std::f32::consts::PI / 4.0);
                         *rotation_rad = snapped;
-                        let side = (len / 1.4142).max(2.0);
+                        let side = (len / std::f32::consts::SQRT_2).max(2.0);
                         *p2 = Point2D::new(p1.x + side, p1.y + side);
                         true
                     } else {
@@ -871,6 +872,7 @@ impl AnnotationManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_emoji_stamp(
         &mut self,
         pos: Point2D,
@@ -919,12 +921,9 @@ impl AnnotationManager {
 
     /// Find the top-most shape directly under the cursor point (for Transform tool).
     pub fn find_shape_at(&self, pos: Point2D, tolerance: f32) -> Option<usize> {
-        for i in (0..self.shapes.len()).rev() {
-            if self.shapes[i].hit_test(pos, tolerance) {
-                return Some(i);
-            }
-        }
-        None
+        (0..self.shapes.len())
+            .rev()
+            .find(|&i| self.shapes[i].hit_test(pos, tolerance))
     }
 
     /// Retrieve the oriented bounding box of the active selection.
@@ -1124,6 +1123,7 @@ impl AnnotationManager {
     }
 
     /// Prepare for a transform operation: snapshots selected shapes and bounding box
+    #[allow(clippy::type_complexity)]
     pub fn begin_transform(&mut self) -> (Vec<(usize, Shape)>, Option<(Point2D, Point2D)>) {
         self.push_undo();
         let snapshot: Vec<(usize, Shape)> = self
@@ -1504,8 +1504,8 @@ pub fn simplify_polyline(pts: &[Point2D], tolerance: f32) -> Vec<Point2D> {
     let p_start = pts[0];
     let p_end = pts[end];
 
-    for i in 1..end {
-        let d = perpendicular_distance(pts[i], p_start, p_end);
+    for (i, &pt) in pts.iter().enumerate().take(end).skip(1) {
+        let d = perpendicular_distance(pt, p_start, p_end);
         if d > dmax {
             index = i;
             dmax = d;

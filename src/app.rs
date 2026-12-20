@@ -30,6 +30,7 @@ pub struct App {
     pub last_rendered_cursor: Point2D,
     pub needs_render: bool,
     pub last_osd_had_tokens: bool,
+    pub last_osd_sig: u64,
     pub topmost_tick_counter: usize,
 
     pub keystroke_state: Arc<Mutex<KeystrokeState>>,
@@ -130,10 +131,8 @@ impl App {
             // Mutually exclusive: default to highlighter mode if enabled, else whichever is enabled
             if config.highlighter.enabled {
                 config.laser.enabled = false;
-            } else if config.laser.enabled {
-                config.highlighter.enabled = false;
             } else {
-                config.highlighter.enabled = true;
+                config.highlighter.enabled = !config.laser.enabled;
             }
             let shared_config = Arc::new(Mutex::new(config.clone()));
             let renderer = D2DRenderer::new(hwnd_overlay, vx, vy, vw, vh)?;
@@ -174,6 +173,7 @@ impl App {
                 last_rendered_cursor: Point2D::new(-9999.0, -9999.0),
                 needs_render: true,
                 last_osd_had_tokens: false,
+                last_osd_sig: 0,
                 topmost_tick_counter: 0,
                 keystroke_state,
                 key_hook_mgr,
@@ -686,7 +686,7 @@ impl App {
                 })));
             }
             IDM_EXIT => unsafe {
-                let _ = PostQuitMessage(0);
+                PostQuitMessage(0);
             },
 
             // Color presets (2200..2219)
@@ -745,7 +745,7 @@ unsafe extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
         }
 
         WM_COMMAND => {
-            let cmd_id = (wparam.0 & 0xFFFF) as usize;
+            let cmd_id = wparam.0 & 0xFFFF;
             app.handle_command(cmd_id);
             LRESULT(0)
         }
@@ -757,19 +757,33 @@ unsafe extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                     app.needs_render = true;
                 }
 
-                // 2. Tick keystroke cleanup and fetch tokens
-                let mut osd_active = false;
-                let tokens_snapshot = if let Ok(mut k_state) = app.keystroke_state.lock() {
-                    osd_active = k_state.tick_cleanup(app.config.osd.stay_duration_ms, app.config.osd.fade_duration_ms);
-                    k_state.active_tokens.clone()
-                } else {
-                    Vec::new()
-                };
+                // 2. Tick keystroke cleanup and repaint only when OSD changes, fades, or clears
+                let stay_ms = app.config.osd.stay_duration_ms;
+                let fade_ms = app.config.osd.fade_duration_ms;
+                let (osd_active, osd_fading, osd_sig, tokens_snapshot) =
+                    if let Ok(mut k_state) = app.keystroke_state.lock() {
+                        let active = k_state.tick_cleanup(stay_ms, fade_ms);
+                        let fading = k_state.active_tokens.iter().any(|t| t.alpha(stay_ms, fade_ms) < 0.999);
+                        let mut sig = 0xcbf29ce484222325u64;
+                        sig ^= k_state.active_tokens.len() as u64;
+                        for tok in &k_state.active_tokens {
+                            for b in tok.text.bytes() {
+                                sig ^= b as u64;
+                                sig = sig.wrapping_mul(0x100000001b3);
+                            }
+                            sig ^= 0xFF;
+                        }
+                        let snap = if active { k_state.active_tokens.clone() } else { Vec::new() };
+                        (active, fading, sig, snap)
+                    } else {
+                        (false, false, 0, Vec::new())
+                    };
 
-                if app.config.osd.enabled && (osd_active || app.last_osd_had_tokens) {
+                if app.config.osd.enabled && (osd_fading || osd_sig != app.last_osd_sig || (app.last_osd_had_tokens && !osd_active)) {
                     app.needs_render = true;
                 }
                 app.last_osd_had_tokens = osd_active;
+                app.last_osd_sig = osd_sig;
 
                 // 3. Check if cursor moved across ANY screen (reduced sensitivity threshold to avoid jitter renders)
                 let mut pt = POINT::default();
@@ -825,12 +839,12 @@ unsafe extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
                         &app.annotation_mgr,
                         app.active_tool,
                         app.is_drawing_mode,
-                        &app.toolbar,
+                        &mut app.toolbar,
                         &tokens_snapshot,
                     );
 
-                    // Keep rendering while animations (laser, osd) are active
-                    app.needs_render = osd_active
+                    // Keep rendering only while animations (fading OSD or laser) are active
+                    app.needs_render = osd_fading
                         || !app.annotation_mgr.laser_points.is_empty();
                 }
             }
@@ -841,7 +855,7 @@ unsafe extern "system" fn controller_wndproc(hwnd: HWND, msg: u32, wparam: WPARA
             app.config.annotation.toolbar_x = app.toolbar.x;
             app.config.annotation.toolbar_y = app.toolbar.y;
             let _ = app.config.save();
-            let _ = PostQuitMessage(0);
+            PostQuitMessage(0);
             LRESULT(0)
         }
 
@@ -1355,10 +1369,8 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             }
             app.is_mouse_down = false;
 
-            if app.is_drawing_mode {
-                if app.annotation_mgr.finish_drawing() {
-                    app.needs_render = true;
-                }
+            if app.is_drawing_mode && app.annotation_mgr.finish_drawing() {
+                app.needs_render = true;
             }
 
             LRESULT(0)

@@ -3,8 +3,10 @@ use std::mem::ManuallyDrop;
 use crate::annotation::{ActiveTool, AnnotationManager};
 use crate::config::AppConfig;
 use crate::geometry::Point2D;
+use crate::ui_theme::{self, BrushCache};
 
 use windows::core::*;
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -14,6 +16,136 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+
+const PANEL_CUT: f32 = 12.0;
+const FLYOUT_CUT: f32 = 10.0;
+const BTN_CUT: f32 = 7.0;
+const CELL_CUT: f32 = 6.0;
+
+pub struct ToolbarRenderContext<'a> {
+    pub rt: &'a ID2D1RenderTarget,
+    pub factory: &'a ID2D1Factory,
+    pub round_stroke: &'a ID2D1StrokeStyle,
+    pub text_format_ui: &'a IDWriteTextFormat,
+    pub text_format_small: &'a IDWriteTextFormat,
+    pub text_format_value: &'a IDWriteTextFormat,
+    pub text_format_emoji: &'a IDWriteTextFormat,
+    pub config: &'a AppConfig,
+    pub active_tool: ActiveTool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub annotations_hidden: bool,
+}
+
+struct CachedIconGeos {
+    burn_outer: ID2D1PathGeometry,
+    burn_inner: ID2D1PathGeometry,
+    undo_arc: ID2D1PathGeometry,
+    redo_arc: ID2D1PathGeometry,
+    eye_outline: ID2D1PathGeometry,
+    soft_label: Vec<u16>,
+    opac_label: Vec<u16>,
+    size_label: Vec<u16>,
+}
+
+impl CachedIconGeos {
+    unsafe fn create(factory: &ID2D1Factory) -> Result<Self> {
+        let burn_outer = factory.CreatePathGeometry()?;
+        {
+            let sink = burn_outer.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: -7.5 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: 6.5, y: -2.5 },
+                point2: D2D_POINT_2F { x: 6.5, y: 6.5 },
+                point3: D2D_POINT_2F { x: 0.0, y: 7.2 },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: -6.5, y: 6.5 },
+                point2: D2D_POINT_2F { x: -6.5, y: -2.5 },
+                point3: D2D_POINT_2F { x: 0.0, y: -7.5 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+
+        let burn_inner = factory.CreatePathGeometry()?;
+        {
+            let sink = burn_inner.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: 0.0, y: 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: 2.6, y: 2.5 },
+                point2: D2D_POINT_2F { x: 2.2, y: 5.8 },
+                point3: D2D_POINT_2F { x: 0.0, y: 6.0 },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: -2.2, y: 5.8 },
+                point2: D2D_POINT_2F { x: -2.6, y: 2.5 },
+                point3: D2D_POINT_2F { x: 0.0, y: 0.5 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+
+        let undo_arc = factory.CreatePathGeometry()?;
+        {
+            let sink = undo_arc.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: -5.2, y: -2.6 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: -3.2, y: 5.2 },
+                size: D2D_SIZE_F { width: 6.0, height: 6.0 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_LARGE,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+
+        let redo_arc = factory.CreatePathGeometry()?;
+        {
+            let sink = redo_arc.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: 5.2, y: -2.6 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: 3.2, y: 5.2 },
+                size: D2D_SIZE_F { width: 6.0, height: 6.0 },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_LARGE,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+        }
+
+        let eye_outline = factory.CreatePathGeometry()?;
+        {
+            let sink = eye_outline.Open()?;
+            sink.BeginFigure(D2D_POINT_2F { x: -7.5, y: 0.0 }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: -3.5, y: -5.5 },
+                point2: D2D_POINT_2F { x: 3.5, y: -5.5 },
+                point3: D2D_POINT_2F { x: 7.5, y: 0.0 },
+            });
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: D2D_POINT_2F { x: 3.5, y: 5.5 },
+                point2: D2D_POINT_2F { x: -3.5, y: 5.5 },
+                point3: D2D_POINT_2F { x: -7.5, y: 0.0 },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+        }
+
+        Ok(Self {
+            burn_outer,
+            burn_inner,
+            undo_arc,
+            redo_arc,
+            eye_outline,
+            soft_label: "Soft".encode_utf16().collect(),
+            opac_label: "Opac".encode_utf16().collect(),
+            size_label: "Size".encode_utf16().collect(),
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DraggingSlider {
@@ -165,6 +297,9 @@ pub struct DrawingToolbar {
     pub confirm_clear: bool,
     pub confirm_exit: bool,
     pub pending_open_settings: bool,
+
+    brushes: BrushCache,
+    icon_geos: Option<CachedIconGeos>,
 }
 
 impl DrawingToolbar {
@@ -192,6 +327,8 @@ impl DrawingToolbar {
             confirm_clear: false,
             confirm_exit: false,
             pending_open_settings: false,
+            brushes: BrushCache::new(),
+            icon_geos: None,
         }
     }
 
@@ -773,99 +910,151 @@ impl DrawingToolbar {
         config.annotation.save_tool_settings(active_tool.as_str());
     }
 
-    /// Render the floating control panel using flat, borderless Direct2D shapes
-    pub unsafe fn render(
-        &self,
-        rt: &ID2D1RenderTarget,
-        text_format_ui: &IDWriteTextFormat,
-        text_format_small: &IDWriteTextFormat,
-        text_format_emoji: &IDWriteTextFormat,
-        config: &AppConfig,
-        active_tool: ActiveTool,
-        can_undo: bool,
-        can_redo: bool,
-        annotations_hidden: bool,
-    ) -> Result<()> {
+    /// Render the floating control panel with top-right / bottom-left snipped HUD geometry.
+    pub unsafe fn render(&mut self, ctx: ToolbarRenderContext<'_>) -> Result<()> {
+        if self.icon_geos.is_none() {
+            self.icon_geos = CachedIconGeos::create(ctx.factory).ok();
+        }
+        let Some(geos) = self.icon_geos.as_ref() else {
+            return Ok(());
+        };
+
+        let rt = ctx.rt;
+        let factory = ctx.factory;
+        let round_stroke = Some(ctx.round_stroke);
+        let config = ctx.config;
+        let active_tool = ctx.active_tool;
+        let locked = ctx.annotations_hidden;
+        let pal = ui_theme::theme_palette(&config.ui_theme);
+
         let x = self.x;
         let y = self.y;
         let w = self.width;
         let h = self.height;
         let panel_op = config.annotation.toolbar_opacity.clamp(0.3, 1.0);
 
-        // Panel Background Card (flat dark acrylic)
-        let card_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
-            radiusX: 12.0,
-            radiusY: 12.0,
+        // Panel background card (TR/BL snipped chamfer, active theme palette + hairline border)
+        let card_rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        ui_theme::draw_snipped_box(
+            rt,
+            factory,
+            &mut self.brushes,
+            card_rect,
+            PANEL_CUT,
+            Some(ui_theme::with_alpha(pal.bg_surface, panel_op)),
+            Some((ui_theme::with_alpha(pal.border_control, panel_op.max(0.55)), 1.0)),
+        )?;
+        ui_theme::draw_chamfer_ticks(
+            rt,
+            &mut self.brushes,
+            card_rect,
+            PANEL_CUT,
+            ui_theme::with_alpha(pal.accent, panel_op * 0.65),
+            1.2,
+        )?;
+
+        // Top drag handle bar (snipped TR/BL micro bar)
+        let handle_rect = D2D_RECT_F {
+            left: x + w * 0.5 - 20.0,
+            top: y + 5.0,
+            right: x + w * 0.5 + 20.0,
+            bottom: y + 9.0,
         };
-        let bg_brush = rt.CreateSolidColorBrush(
-            &D2D1_COLOR_F { r: 0.09, g: 0.10, b: 0.14, a: panel_op },
+        ui_theme::draw_snipped_box(
+            rt,
+            factory,
+            &mut self.brushes,
+            handle_rect,
+            2.0,
+            Some(ui_theme::with_alpha(pal.text_muted, panel_op * 0.78)),
             None,
         )?;
-        rt.FillRoundedRectangle(&card_rect, &bg_brush);
 
-        // Top Bar Handle
-        let handle_pill = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x + w * 0.5 - 18.0, top: y + 5.0, right: x + w * 0.5 + 18.0, bottom: y + 9.0 },
-            radiusX: 2.0,
-            radiusY: 2.0,
+        let caret_color = if locked {
+            ui_theme::with_alpha(pal.text_muted, 0.30)
+        } else {
+            ui_theme::with_alpha(pal.text_secondary, 0.90)
         };
-        let handle_brush = rt.CreateSolidColorBrush(
-            &D2D1_COLOR_F { r: 0.50, g: 0.55, b: 0.68, a: panel_op * 0.85 },
-            None,
-        )?;
-        rt.FillRoundedRectangle(&handle_pill, &handle_brush);
 
-        let factory = rt.GetFactory()?;
-        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            dashCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            miterLimit: 1.0,
-            dashStyle: D2D1_DASH_STYLE_SOLID,
-            dashOffset: 0.0,
-        };
-        let round_stroke_style = factory.CreateStrokeStyle(&stroke_props, None).ok();
-        let locked = annotations_hidden;
-        let arrow_alpha = if locked { 0.30 } else { 0.92 };
-        let arrow_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.85, g: 0.88, b: 0.96, a: arrow_alpha }, None)?;
-        let arrow_wide: Vec<u16> = "▾".encode_utf16().collect();
-
-        // Borderless flat button renderer (no outlines, no gradients)
-        let draw_btn_bg = |left: f32, top: f32, right: f32, bottom: f32, is_active: bool, is_alert: bool, is_disabled: bool| -> Result<()> {
-            let r = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left, top, right, bottom },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let bg_color = if is_disabled {
-                D2D1_COLOR_F { r: 0.12, g: 0.13, b: 0.17, a: panel_op * 0.45 }
+        // Shared snipped button renderer
+        let draw_btn_bg = |brushes: &mut BrushCache,
+                           rect: D2D_RECT_F,
+                           is_active: bool,
+                           is_alert: bool,
+                           is_disabled: bool|
+         -> Result<()> {
+            let (fill, border) = if is_disabled {
+                (
+                    ui_theme::with_alpha(pal.bg_disabled, panel_op * 0.45),
+                    ui_theme::with_alpha(pal.border_subtle, 0.35),
+                )
             } else if is_alert {
-                D2D1_COLOR_F { r: 0.72, g: 0.18, b: 0.22, a: panel_op }
+                (
+                    ui_theme::with_alpha(pal.semantic_alert_fill, panel_op.max(0.90)),
+                    pal.semantic_alert,
+                )
             } else if is_active {
-                D2D1_COLOR_F { r: 0.20, g: 0.36, b: 0.75, a: panel_op }
+                (
+                    ui_theme::with_alpha(pal.bg_active_tint, panel_op.max(0.92)),
+                    pal.accent_border,
+                )
             } else {
-                D2D1_COLOR_F { r: 0.15, g: 0.17, b: 0.23, a: panel_op * 0.92 }
+                (
+                    ui_theme::with_alpha(pal.bg_control, panel_op * 0.92),
+                    ui_theme::with_alpha(pal.border_subtle, panel_op.max(0.55)),
+                )
             };
-            let b_brush = rt.CreateSolidColorBrush(&bg_color, None)?;
-            rt.FillRoundedRectangle(&r, &b_brush);
+            ui_theme::draw_snipped_box(
+                rt,
+                factory,
+                brushes,
+                rect,
+                BTN_CUT,
+                Some(fill),
+                Some((border, 1.0)),
+            )?;
+            if is_active && !is_disabled && !is_alert {
+                ui_theme::draw_chamfer_ticks(rt, brushes, rect, BTN_CUT, pal.accent, 1.4)?;
+            }
             Ok(())
         };
 
-        let draw_icon_btn = |rel_x: f32, rel_y: f32, icon: FeatherIcon, is_active: bool, is_alert: bool, is_disabled: bool| -> Result<()> {
-            let left = x + rel_x;
-            let top = y + rel_y;
-            let right = left + BTN_SIZE;
-            let bottom = top + BTN_SIZE;
-            draw_btn_bg(left, top, right, bottom, is_active, is_alert, is_disabled)?;
+        let draw_icon_btn = |brushes: &mut BrushCache,
+                             rel_x: f32,
+                             rel_y: f32,
+                             icon: FeatherIcon,
+                             is_active: bool,
+                             is_alert: bool,
+                             is_disabled: bool|
+         -> Result<()> {
+            let rect = D2D_RECT_F {
+                left: x + rel_x,
+                top: y + rel_y,
+                right: x + rel_x + BTN_SIZE,
+                bottom: y + rel_y + BTN_SIZE,
+            };
+            draw_btn_bg(brushes, rect, is_active, is_alert, is_disabled)?;
 
-            let icon_alpha = if is_disabled { 0.30 } else { 1.0 };
-            let icon_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: icon_alpha }, None)?;
-            draw_feather_icon(rt, &factory, left + BTN_SIZE * 0.5, top + BTN_SIZE * 0.5, icon, &icon_brush, round_stroke_style.as_ref())
+            let icon_color = if is_disabled {
+                ui_theme::with_alpha(pal.text_muted, 0.32)
+            } else if is_active || is_alert {
+                pal.text_primary
+            } else {
+                ui_theme::with_alpha(pal.text_primary, 0.90)
+            };
+            let icon_brush = brushes.get(rt, icon_color)?;
+            draw_feather_icon(
+                rt,
+                geos,
+                rect.left + BTN_SIZE * 0.5,
+                rect.top + BTN_SIZE * 0.5,
+                icon,
+                &icon_brush,
+                round_stroke,
+            )
         };
 
-        // Row 1: Pen/Text, Burn/Dodge, Eraser/Transform (all remember toggle state independently)
+        // Row 1: Pen/Text, Burn/Dodge, Eraser/Transform (independent toggle memory)
         let pen_icon = if active_tool == ActiveTool::Text
             || (active_tool != ActiveTool::Freehand && config.annotation.last_pen_text == "text")
         {
@@ -888,6 +1077,7 @@ impl DrawingToolbar {
             FeatherIcon::Eraser
         };
         draw_icon_btn(
+            &mut self.brushes,
             COL1_X,
             ROW1_Y,
             pen_icon,
@@ -896,6 +1086,7 @@ impl DrawingToolbar {
             locked,
         )?;
         draw_icon_btn(
+            &mut self.brushes,
             COL2_X,
             ROW1_Y,
             burn_dodge_icon,
@@ -904,6 +1095,7 @@ impl DrawingToolbar {
             locked,
         )?;
         draw_icon_btn(
+            &mut self.brushes,
             COL3_X,
             ROW1_Y,
             eraser_icon,
@@ -912,60 +1104,44 @@ impl DrawingToolbar {
             locked,
         )?;
 
-        // Row 2: Shapes, Emoji, Color/Invert (all with overlapping corner flyout cues)
+        // Row 2: Shapes, Emoji, Color/Invert with crisp geometric corner flyout carets
         let shapes_active = !locked && (active_tool.is_shape() || self.shapes_flyout_open);
         let shape_icon = Self::current_shape_icon(config, active_tool);
-        draw_icon_btn(COL1_X, ROW2_Y, shape_icon, shapes_active, false, locked)?;
-        let s_left = x + COL1_X;
-        let s_top = y + ROW2_Y;
-        rt.DrawText(
-            &arrow_wide,
-            text_format_small,
-            &D2D_RECT_F {
-                left: s_left + BTN_SIZE - 11.0,
-                top: s_top + BTN_SIZE - 13.0,
-                right: s_left + BTN_SIZE - 1.0,
-                bottom: s_top + BTN_SIZE,
-            },
-            &arrow_brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-
-        let e_left = x + COL2_X;
-        let e_top = y + ROW2_Y;
-        draw_btn_bg(
-            e_left,
-            e_top,
-            e_left + BTN_SIZE,
-            e_top + BTN_SIZE,
-            !locked && (active_tool == ActiveTool::Emoji || self.emoji_flyout_open),
-            false,
-            locked,
+        draw_icon_btn(&mut self.brushes, COL1_X, ROW2_Y, shape_icon, shapes_active, false, locked)?;
+        ui_theme::draw_corner_caret(
+            rt,
+            factory,
+            &mut self.brushes,
+            x + COL1_X + BTN_SIZE - 1.5,
+            y + ROW2_Y + BTN_SIZE - 1.5,
+            5.5,
+            if shapes_active { pal.accent_text } else { caret_color },
         )?;
+
+        let e_rect_btn = D2D_RECT_F {
+            left: x + COL2_X,
+            top: y + ROW2_Y,
+            right: x + COL2_X + BTN_SIZE,
+            bottom: y + ROW2_Y + BTN_SIZE,
+        };
+        let emoji_active = !locked && (active_tool == ActiveTool::Emoji || self.emoji_flyout_open);
+        draw_btn_bg(&mut self.brushes, e_rect_btn, emoji_active, false, locked)?;
         let e_wide: Vec<u16> = config.annotation.selected_emoji.encode_utf16().collect();
-        let white_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
-        let e_rect = D2D_RECT_F {
-            left: e_left + 7.0,
-            top: e_top + 6.0,
-            right: e_left + BTN_SIZE - 3.0,
-            bottom: e_top + BTN_SIZE - 3.0,
+        let white_brush = self.brushes.get(rt, pal.text_primary)?;
+        let e_box = D2D_RECT_F {
+            left: e_rect_btn.left + 7.0,
+            top: e_rect_btn.top + 6.0,
+            right: e_rect_btn.right - 3.0,
+            bottom: e_rect_btn.bottom - 3.0,
         };
         if locked {
             let layer = rt.CreateLayer(None).ok();
             if let Some(ref l) = layer {
                 let lp = D2D1_LAYER_PARAMETERS {
-                    contentBounds: e_rect,
+                    contentBounds: e_box,
                     geometricMask: ManuallyDrop::new(None),
                     maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                    maskTransform: windows::Foundation::Numerics::Matrix3x2 {
-                        M11: 1.0,
-                        M12: 0.0,
-                        M21: 0.0,
-                        M22: 1.0,
-                        M31: 0.0,
-                        M32: 0.0,
-                    },
+                    maskTransform: Matrix3x2::identity(),
                     opacity: 0.30,
                     opacityBrush: ManuallyDrop::new(None),
                     layerOptions: D2D1_LAYER_OPTIONS_NONE,
@@ -974,8 +1150,8 @@ impl DrawingToolbar {
             }
             rt.DrawText(
                 &e_wide,
-                text_format_ui,
-                &e_rect,
+                ctx.text_format_ui,
+                &e_box,
                 &white_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -986,111 +1162,128 @@ impl DrawingToolbar {
         } else {
             rt.DrawText(
                 &e_wide,
-                text_format_ui,
-                &e_rect,
+                ctx.text_format_ui,
+                &e_box,
                 &white_brush,
                 D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
-        rt.DrawText(
-            &arrow_wide,
-            text_format_small,
-            &D2D_RECT_F {
-                left: e_left + BTN_SIZE - 11.0,
-                top: e_top + BTN_SIZE - 13.0,
-                right: e_left + BTN_SIZE - 1.0,
-                bottom: e_top + BTN_SIZE,
-            },
-            &arrow_brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-
-        let c_left = x + COL3_X;
-        let c_top = y + ROW2_Y;
-        draw_btn_bg(
-            c_left,
-            c_top,
-            c_left + BTN_SIZE,
-            c_top + BTN_SIZE,
-            !locked && self.color_flyout_open,
-            false,
-            locked,
+        ui_theme::draw_corner_caret(
+            rt,
+            factory,
+            &mut self.brushes,
+            e_rect_btn.right - 1.5,
+            e_rect_btn.bottom - 1.5,
+            5.5,
+            if emoji_active { pal.accent_text } else { caret_color },
         )?;
-        let dot_cx = c_left + BTN_SIZE * 0.5;
-        let dot_cy = c_top + BTN_SIZE * 0.5;
+
+        let c_rect_btn = D2D_RECT_F {
+            left: x + COL3_X,
+            top: y + ROW2_Y,
+            right: x + COL3_X + BTN_SIZE,
+            bottom: y + ROW2_Y + BTN_SIZE,
+        };
+        let color_active = !locked && self.color_flyout_open;
+        draw_btn_bg(&mut self.brushes, c_rect_btn, color_active, false, locked)?;
         let swatch_alpha = if locked { 0.30 } else { 1.0 };
         if config.annotation.invert_color {
-            draw_invert_symbol(rt, &factory, dot_cx, dot_cy, 8.0, swatch_alpha)?;
+            ui_theme::draw_invert_symbol(
+                rt,
+                factory,
+                &mut self.brushes,
+                c_rect_btn.left + BTN_SIZE * 0.5,
+                c_rect_btn.top + BTN_SIZE * 0.5,
+                8.0,
+                swatch_alpha,
+            )?;
         } else {
             let cur_c = config.annotation.current_color;
-            let dot_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: cur_c[0], g: cur_c[1], b: cur_c[2], a: swatch_alpha }, None)?;
-            let dot_ellipse = D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: dot_cx, y: dot_cy },
-                radiusX: 7.5,
-                radiusY: 7.5,
-            };
-            rt.FillEllipse(&dot_ellipse, &dot_brush);
+            let swatch_rect = ui_theme::inset_rect(c_rect_btn, 10.0);
+            ui_theme::draw_snipped_box(
+                rt,
+                factory,
+                &mut self.brushes,
+                swatch_rect,
+                4.0,
+                Some(ui_theme::rgba(cur_c[0], cur_c[1], cur_c[2], swatch_alpha)),
+                Some((ui_theme::rgba(1.0, 1.0, 1.0, 0.22 * swatch_alpha), 1.0)),
+            )?;
         }
-        rt.DrawText(
-            &arrow_wide,
-            text_format_small,
-            &D2D_RECT_F {
-                left: c_left + BTN_SIZE - 11.0,
-                top: c_top + BTN_SIZE - 13.0,
-                right: c_left + BTN_SIZE - 1.0,
-                bottom: c_top + BTN_SIZE,
-            },
-            &arrow_brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+        ui_theme::draw_corner_caret(
+            rt,
+            factory,
+            &mut self.brushes,
+            c_rect_btn.right - 1.5,
+            c_rect_btn.bottom - 1.5,
+            5.5,
+            if color_active { pal.accent_text } else { caret_color },
+        )?;
 
-        // Shared dot-free rounded pill slider helper
-        let draw_pill_slider = |row_y: f32, label: &str, frac: f32, disabled: bool| -> Result<()> {
+        // Snipped TR/BL slider helper (no emojis, crisp left label + right tabular %)
+        let draw_hud_slider = |brushes: &mut BrushCache,
+                               row_y: f32,
+                               label_utf16: &[u16],
+                               frac: f32,
+                               disabled: bool|
+         -> Result<()> {
             let sy = y + row_y;
-            let label_alpha = if disabled { 0.35 } else { 1.0 };
-            let label_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.85, g: 0.88, b: 0.95, a: label_alpha }, None)?;
-            let label_wide: Vec<u16> = label.encode_utf16().collect();
+            let label_col = if disabled {
+                ui_theme::with_alpha(pal.text_muted, 0.38)
+            } else {
+                pal.text_secondary
+            };
+            let val_col = if disabled {
+                ui_theme::with_alpha(pal.text_muted, 0.35)
+            } else {
+                pal.accent_text
+            };
+
+            let label_brush = brushes.get(rt, label_col)?;
             rt.DrawText(
-                &label_wide,
-                text_format_small,
-                &D2D_RECT_F { left: x + 6.0, top: sy, right: x + w - 6.0, bottom: sy + 13.0 },
+                label_utf16,
+                ctx.text_format_small,
+                &D2D_RECT_F { left: x + 6.0, top: sy, right: x + w - 42.0, bottom: sy + 14.0 },
                 &label_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            let track_y = sy + 15.0;
-            let track_h = 6.0;
-            let track_w = w - 12.0;
-            let radius = 3.0;
-            let track_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.20, g: 0.22, b: 0.28, a: panel_op }, None)?;
-            let track_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x + 6.0, top: track_y, right: x + 6.0 + track_w, bottom: track_y + track_h },
-                radiusX: radius,
-                radiusY: radius,
-            };
-            rt.FillRoundedRectangle(&track_rect, &track_bg);
+            let pct = (frac.clamp(0.0, 1.0) * 100.0).round() as i32;
+            let val_str = format!("{}%", pct);
+            let val_wide: Vec<u16> = val_str.encode_utf16().collect();
+            let val_brush = brushes.get(rt, val_col)?;
+            rt.DrawText(
+                &val_wide,
+                ctx.text_format_value,
+                &D2D_RECT_F { left: x + w - 44.0, top: sy, right: x + w - 6.0, bottom: sy + 14.0 },
+                &val_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
 
-            let clamped = frac.clamp(0.0, 1.0);
-            if clamped > 0.005 {
-                let fill_w = (track_w * clamped).max(track_h);
-                let fill_col = if disabled {
-                    D2D1_COLOR_F { r: 0.32, g: 0.38, b: 0.50, a: 0.45 }
-                } else {
-                    D2D1_COLOR_F { r: 0.30, g: 0.55, b: 0.98, a: 1.0 }
-                };
-                let fill_bg = rt.CreateSolidColorBrush(&fill_col, None)?;
-                let fill_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: x + 6.0, top: track_y, right: x + 6.0 + fill_w, bottom: track_y + track_h },
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                rt.FillRoundedRectangle(&fill_rect, &fill_bg);
-            }
-            Ok(())
+            let track_rect = D2D_RECT_F {
+                left: x + 6.0,
+                top: sy + 16.0,
+                right: x + w - 6.0,
+                bottom: sy + 23.0,
+            };
+            let fill_col = if disabled {
+                ui_theme::with_alpha(pal.text_muted, 0.35)
+            } else {
+                pal.accent
+            };
+            ui_theme::draw_snipped_slider(
+                rt,
+                factory,
+                brushes,
+                track_rect,
+                frac,
+                ui_theme::with_alpha(pal.bg_track, panel_op.max(0.85)),
+                Some(pal.border_subtle),
+                fill_col,
+            )
         };
 
         // Sliders (1st: Softness, 2nd: Opacity, 3rd: Size)
@@ -1100,94 +1293,113 @@ impl DrawingToolbar {
         } else {
             0.0
         };
-        draw_pill_slider(
-            SLIDER_SOFTNESS_Y,
-            &format!("🌫 Soft {:.0}%", soft_frac * 100.0),
-            soft_frac,
-            !soft_enabled,
-        )?;
+        draw_hud_slider(&mut self.brushes, SLIDER_SOFTNESS_Y, &geos.soft_label, soft_frac, !soft_enabled)?;
 
         let op_frac = ((config.annotation.stroke_opacity - 0.05) / 0.95).clamp(0.0, 1.0);
-        draw_pill_slider(SLIDER_OPACITY_Y, &format!("💧 Opac {:.0}%", op_frac * 100.0), op_frac, locked)?;
+        draw_hud_slider(&mut self.brushes, SLIDER_OPACITY_Y, &geos.opac_label, op_frac, locked)?;
 
         let min_w = config.annotation.min_stroke_width.max(0.5);
         let max_w = config.annotation.max_stroke_width.max(min_w + 1.0);
         let size_frac = ((config.annotation.stroke_width - min_w) / (max_w - min_w)).clamp(0.0, 1.0);
-        draw_pill_slider(SLIDER_SIZE_Y, &format!("📏 Size {:.0}%", size_frac * 100.0), size_frac, locked)?;
+        draw_hud_slider(&mut self.brushes, SLIDER_SIZE_Y, &geos.size_label, size_frac, locked)?;
 
         // Row 4: Undo, Redo, Clear
-        draw_icon_btn(COL1_X, ROW4_Y, FeatherIcon::Undo, false, false, locked || !can_undo)?;
-        draw_icon_btn(COL2_X, ROW4_Y, FeatherIcon::Redo, false, false, locked || !can_redo)?;
+        draw_icon_btn(&mut self.brushes, COL1_X, ROW4_Y, FeatherIcon::Undo, false, false, locked || !ctx.can_undo)?;
+        draw_icon_btn(&mut self.brushes, COL2_X, ROW4_Y, FeatherIcon::Redo, false, false, locked || !ctx.can_redo)?;
         let clear_icon = if self.confirm_clear { FeatherIcon::ConfirmQuestion } else { FeatherIcon::Trash };
-        draw_icon_btn(COL3_X, ROW4_Y, clear_icon, false, !locked && self.confirm_clear, locked)?;
+        draw_icon_btn(&mut self.brushes, COL3_X, ROW4_Y, clear_icon, false, !locked && self.confirm_clear, locked)?;
 
-        // Row 5: Hide/Show Annotations (Eye), Settings (Gear), Exit (Close)
-        let eye_icon = if annotations_hidden { FeatherIcon::EyeOff } else { FeatherIcon::Eye };
+        // Row 5: Hide/Show Lock (Eye), Settings (Gear), Exit (Close)
+        let eye_icon = if locked { FeatherIcon::EyeOff } else { FeatherIcon::Eye };
         let exit_icon = if self.confirm_exit { FeatherIcon::ConfirmQuestion } else { FeatherIcon::Close };
-        draw_icon_btn(COL1_X, ROW5_Y, eye_icon, annotations_hidden, false, false)?;
-        draw_icon_btn(COL2_X, ROW5_Y, FeatherIcon::Settings, false, false, false)?;
-        draw_icon_btn(COL3_X, ROW5_Y, exit_icon, false, self.confirm_exit, false)?;
+        draw_icon_btn(&mut self.brushes, COL1_X, ROW5_Y, eye_icon, locked, false, false)?;
+        draw_icon_btn(&mut self.brushes, COL2_X, ROW5_Y, FeatherIcon::Settings, false, false, false)?;
+        draw_icon_btn(&mut self.brushes, COL3_X, ROW5_Y, exit_icon, false, self.confirm_exit, false)?;
 
-        // Render active flyout card
+        // Render active flyout card (TR/BL snipped chamfer)
         if self.has_open_flyout() {
             let flyout_rect = self.get_flyout_rect();
-            let f_rect = D2D1_ROUNDED_RECT {
-                rect: flyout_rect,
-                radiusX: 10.0,
-                radiusY: 10.0,
-            };
-            let f_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.12, a: 0.98 }, None)?;
-            rt.FillRoundedRectangle(&f_rect, &f_bg);
+            ui_theme::draw_snipped_box(
+                rt,
+                factory,
+                &mut self.brushes,
+                flyout_rect,
+                FLYOUT_CUT,
+                Some(ui_theme::with_alpha(pal.bg_surface, 0.98)),
+                Some((pal.border_control, 1.0)),
+            )?;
+            ui_theme::draw_chamfer_ticks(
+                rt,
+                &mut self.brushes,
+                flyout_rect,
+                FLYOUT_CUT,
+                pal.accent_dim,
+                1.2,
+            )?;
 
             let start_x = flyout_rect.left + FLYOUT_PAD;
             let start_y = flyout_rect.top + FLYOUT_PAD;
 
             if self.shapes_flyout_open {
-                let item_bg_norm = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.22, a: 0.92 }, None)?;
-                let item_bg_sel = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.22, g: 0.38, b: 0.75, a: 1.0 }, None)?;
                 for (idx, item) in SHAPE_FLYOUT_ITEMS.iter().enumerate() {
                     let col = idx % 3;
                     let row = idx / 3;
                     let ix = start_x + col as f32 * (FLYOUT_CELL + FLYOUT_GAP);
                     let iy = start_y + row as f32 * (FLYOUT_CELL + FLYOUT_GAP);
-                    let item_rect = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: ix, top: iy, right: ix + FLYOUT_CELL, bottom: iy + FLYOUT_CELL },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                    let item_rect = D2D_RECT_F {
+                        left: ix,
+                        top: iy,
+                        right: ix + FLYOUT_CELL,
+                        bottom: iy + FLYOUT_CELL,
                     };
                     let is_sel = Self::is_shape_item_selected(*item, config, active_tool);
-                    rt.FillRoundedRectangle(&item_rect, if is_sel { &item_bg_sel } else { &item_bg_norm });
+                    ui_theme::draw_snipped_box(
+                        rt,
+                        factory,
+                        &mut self.brushes,
+                        item_rect,
+                        CELL_CUT,
+                        Some(if is_sel { pal.bg_active_tint } else { pal.bg_control }),
+                        Some((if is_sel { pal.accent_border } else { pal.border_subtle }, 1.0)),
+                    )?;
                     draw_feather_icon(
                         rt,
-                        &factory,
+                        geos,
                         ix + FLYOUT_CELL * 0.5,
                         iy + FLYOUT_CELL * 0.5,
                         item.icon,
                         &white_brush,
-                        round_stroke_style.as_ref(),
+                        round_stroke,
                     )?;
                 }
             } else if self.emoji_flyout_open {
-                let item_bg_norm = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.22, a: 0.92 }, None)?;
-                let item_bg_sel = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.22, g: 0.38, b: 0.75, a: 1.0 }, None)?;
                 for (idx, emoji_char) in config.annotation.custom_emojis.iter().enumerate().take(9) {
                     let col = idx % 3;
                     let row = idx / 3;
                     let ex = start_x + col as f32 * (FLYOUT_CELL + FLYOUT_GAP);
                     let ey = start_y + row as f32 * (FLYOUT_CELL + FLYOUT_GAP);
                     let is_sel = config.annotation.selected_emoji == *emoji_char;
-                    let item_rect = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: ex, top: ey, right: ex + FLYOUT_CELL, bottom: ey + FLYOUT_CELL },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                    let item_rect = D2D_RECT_F {
+                        left: ex,
+                        top: ey,
+                        right: ex + FLYOUT_CELL,
+                        bottom: ey + FLYOUT_CELL,
                     };
-                    rt.FillRoundedRectangle(&item_rect, if is_sel { &item_bg_sel } else { &item_bg_norm });
+                    ui_theme::draw_snipped_box(
+                        rt,
+                        factory,
+                        &mut self.brushes,
+                        item_rect,
+                        CELL_CUT,
+                        Some(if is_sel { pal.bg_active_tint } else { pal.bg_control }),
+                        Some((if is_sel { pal.accent_border } else { pal.border_subtle }, 1.0)),
+                    )?;
 
                     let wide_e: Vec<u16> = emoji_char.encode_utf16().collect();
                     let e_box = D2D_RECT_F { left: ex + 3.0, top: ey + 3.0, right: ex + FLYOUT_CELL, bottom: ey + FLYOUT_CELL };
                     rt.DrawText(
                         &wide_e,
-                        text_format_emoji,
+                        ctx.text_format_emoji,
                         &e_box,
                         &white_brush,
                         D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
@@ -1195,17 +1407,16 @@ impl DrawingToolbar {
                     );
                 }
             } else if self.color_flyout_open {
-                let tile_bg_norm = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.16, g: 0.18, b: 0.25, a: 0.95 }, None)?;
-                let tile_bg_sel = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.22, g: 0.38, b: 0.75, a: 1.0 }, None)?;
                 for grid_idx in 0..9 {
                     let col_idx = grid_idx % 3;
                     let row_idx = grid_idx / 3;
                     let cx = start_x + col_idx as f32 * (FLYOUT_CELL + FLYOUT_GAP);
                     let cy = start_y + row_idx as f32 * (FLYOUT_CELL + FLYOUT_GAP);
-                    let item_rect = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: cx, top: cy, right: cx + FLYOUT_CELL, bottom: cy + FLYOUT_CELL },
-                        radiusX: 6.0,
-                        radiusY: 6.0,
+                    let item_rect = D2D_RECT_F {
+                        left: cx,
+                        top: cy,
+                        right: cx + FLYOUT_CELL,
+                        bottom: cy + FLYOUT_CELL,
                     };
 
                     if let Some(preset_idx) = Self::color_grid_slot(grid_idx) {
@@ -1215,34 +1426,54 @@ impl DrawingToolbar {
                                 && (col[1] - config.annotation.current_color[1]).abs() < 0.03
                                 && (col[2] - config.annotation.current_color[2]).abs() < 0.03;
 
-                            let col_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: col[0], g: col[1], b: col[2], a: 1.0 }, None)?;
-                            rt.FillRoundedRectangle(&item_rect, &col_brush);
+                            ui_theme::draw_snipped_box(
+                                rt,
+                                factory,
+                                &mut self.brushes,
+                                item_rect,
+                                CELL_CUT,
+                                Some(ui_theme::rgba(col[0], col[1], col[2], 1.0)),
+                                Some((if is_sel { pal.text_primary } else { ui_theme::rgba(0.0, 0.0, 0.0, 0.28) }, if is_sel { 1.6 } else { 1.0 })),
+                            )?;
 
                             if is_sel {
                                 let lum = 0.299 * col[0] + 0.587 * col[1] + 0.114 * col[2];
-                                let indicator = if lum > 0.65 {
-                                    D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.12, a: 0.95 }
+                                let ind_col = if lum > 0.65 {
+                                    pal.bg_canvas
                                 } else {
-                                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }
+                                    pal.text_primary
                                 };
-                                let ind_brush = rt.CreateSolidColorBrush(&indicator, None)?;
-                                let center_dot = D2D1_ELLIPSE {
-                                    point: D2D_POINT_2F { x: cx + FLYOUT_CELL * 0.5, y: cy + FLYOUT_CELL * 0.5 },
-                                    radiusX: 4.5,
-                                    radiusY: 4.5,
-                                };
-                                rt.FillEllipse(&center_dot, &ind_brush);
+                                let ind_rect = ui_theme::inset_rect(item_rect, 12.5);
+                                ui_theme::draw_snipped_box(
+                                    rt,
+                                    factory,
+                                    &mut self.brushes,
+                                    ind_rect,
+                                    2.5,
+                                    Some(ind_col),
+                                    None,
+                                )?;
                             }
                         }
                     } else {
                         // Fixed center slot: Invert
-                        rt.FillRoundedRectangle(&item_rect, if config.annotation.invert_color { &tile_bg_sel } else { &tile_bg_norm });
-                        draw_invert_symbol(
+                        let is_inv = config.annotation.invert_color;
+                        ui_theme::draw_snipped_box(
                             rt,
-                            &factory,
+                            factory,
+                            &mut self.brushes,
+                            item_rect,
+                            CELL_CUT,
+                            Some(if is_inv { pal.bg_active_tint } else { pal.bg_control }),
+                            Some((if is_inv { pal.accent_border } else { pal.border_subtle }, 1.0)),
+                        )?;
+                        ui_theme::draw_invert_symbol(
+                            rt,
+                            factory,
+                            &mut self.brushes,
                             cx + FLYOUT_CELL * 0.5,
                             cy + FLYOUT_CELL * 0.5,
-                            10.0,
+                            9.5,
                             1.0,
                         )?;
                     }
@@ -1254,53 +1485,10 @@ impl DrawingToolbar {
     }
 }
 
-/// Flat split diagonal black/white circle for Invert (zero gradients)
-unsafe fn draw_invert_symbol(
-    rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    alpha: f32,
-) -> Result<()> {
-    let base_ellipse = D2D1_ELLIPSE {
-        point: D2D_POINT_2F { x: cx, y: cy },
-        radiusX: radius,
-        radiusY: radius,
-    };
-    let dark_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.08, g: 0.09, b: 0.11, a: alpha }, None)?;
-    rt.FillEllipse(&base_ellipse, &dark_brush);
-
-    let diag = radius * std::f32::consts::FRAC_1_SQRT_2;
-    let p_start = D2D_POINT_2F { x: cx - diag, y: cy + diag };
-    let p_end = D2D_POINT_2F { x: cx + diag, y: cy - diag };
-
-    if let Ok(path) = factory.CreatePathGeometry() {
-        if let Ok(sink) = path.Open() {
-            sink.BeginFigure(p_start, D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddArc(&D2D1_ARC_SEGMENT {
-                point: p_end,
-                size: D2D_SIZE_F { width: radius, height: radius },
-                rotationAngle: 0.0,
-                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                arcSize: D2D1_ARC_SIZE_SMALL,
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            let _ = sink.Close();
-            let light_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.98, g: 0.98, b: 1.0, a: alpha }, None)?;
-            rt.FillGeometry(&path, &light_brush, None);
-        }
-    }
-
-    let rim_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.78, g: 0.82, b: 0.90, a: 0.85 * alpha }, None)?;
-    rt.DrawEllipse(&base_ellipse, &rim_brush, 1.0, None);
-    Ok(())
-}
-
-/// Helper to render vector Feather Icons with flat contrast
+/// Helper to render cached vector icons centered at `(cx, cy)`.
 unsafe fn draw_feather_icon(
     rt: &ID2D1RenderTarget,
-    factory: &ID2D1Factory,
+    geos: &CachedIconGeos,
     cx: f32,
     cy: f32,
     icon: FeatherIcon,
@@ -1323,8 +1511,8 @@ unsafe fn draw_feather_icon(
         FeatherIcon::Eraser => {
             let er = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F { left: cx - 7.0, top: cy - 4.5, right: cx + 7.0, bottom: cy + 4.5 },
-                radiusX: 2.0,
-                radiusY: 2.0,
+                radiusX: 1.5,
+                radiusY: 1.5,
             };
             rt.DrawRoundedRectangle(&er, brush, 1.8, None);
             rt.DrawLine(D2D_POINT_2F { x: cx - 1.5, y: cy - 4.5 }, D2D_POINT_2F { x: cx - 1.5, y: cy + 4.5 }, brush, 1.8, None);
@@ -1342,42 +1530,12 @@ unsafe fn draw_feather_icon(
             rt.DrawLine(D2D_POINT_2F { x: cx + 3.7, y: cy + 2.8 }, D2D_POINT_2F { x: cx + 6.5, y: cy }, brush, 1.8, stroke_style);
         }
         FeatherIcon::Burn => {
-            if let Ok(path) = factory.CreatePathGeometry() {
-                if let Ok(sink) = path.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: cx, y: cy - 7.5 }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx + 6.5, y: cy - 2.5 },
-                        point2: D2D_POINT_2F { x: cx + 6.5, y: cy + 6.5 },
-                        point3: D2D_POINT_2F { x: cx, y: cy + 7.2 },
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx - 6.5, y: cy + 6.5 },
-                        point2: D2D_POINT_2F { x: cx - 6.5, y: cy - 2.5 },
-                        point3: D2D_POINT_2F { x: cx, y: cy - 7.5 },
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    rt.DrawGeometry(&path, brush, 1.8, stroke_style);
-                }
-            }
-            if let Ok(inner) = factory.CreatePathGeometry() {
-                if let Ok(sink) = inner.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: cx, y: cy + 0.5 }, D2D1_FIGURE_BEGIN_FILLED);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx + 2.6, y: cy + 2.5 },
-                        point2: D2D_POINT_2F { x: cx + 2.2, y: cy + 5.8 },
-                        point3: D2D_POINT_2F { x: cx, y: cy + 6.0 },
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx - 2.2, y: cy + 5.8 },
-                        point2: D2D_POINT_2F { x: cx - 2.6, y: cy + 2.5 },
-                        point3: D2D_POINT_2F { x: cx, y: cy + 0.5 },
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    rt.FillGeometry(&inner, brush, None);
-                }
-            }
+            let mut prev = Matrix3x2::default();
+            rt.GetTransform(&mut prev);
+            rt.SetTransform(&Matrix3x2::translation(cx, cy));
+            rt.DrawGeometry(&geos.burn_outer, brush, 1.8, stroke_style);
+            rt.FillGeometry(&geos.burn_inner, brush, None);
+            rt.SetTransform(&prev);
         }
         FeatherIcon::Dodge => {
             let core = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 3.4, radiusY: 3.4 };
@@ -1403,15 +1561,11 @@ unsafe fn draw_feather_icon(
             }
         }
         FeatherIcon::Square { filled } => {
-            let r = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: cx - 6.5, top: cy - 6.5, right: cx + 6.5, bottom: cy + 6.5 },
-                radiusX: 2.0,
-                radiusY: 2.0,
-            };
+            let r = D2D_RECT_F { left: cx - 6.5, top: cy - 6.5, right: cx + 6.5, bottom: cy + 6.5 };
             if filled {
-                rt.FillRoundedRectangle(&r, brush);
+                rt.FillRectangle(&r, brush);
             } else {
-                rt.DrawRoundedRectangle(&r, brush, 2.0, None);
+                rt.DrawRectangle(&r, brush, 2.0, None);
             }
         }
         FeatherIcon::Arrow { wavy } => {
@@ -1444,50 +1598,22 @@ unsafe fn draw_feather_icon(
             }
         }
         FeatherIcon::Undo => {
-            // 75% (270-degree) circular counter-clockwise arrow
-            let r = 6.0;
+            let mut prev = Matrix3x2::default();
+            rt.GetTransform(&mut prev);
+            rt.SetTransform(&Matrix3x2::translation(cx, cy));
+            rt.DrawGeometry(&geos.undo_arc, brush, 1.9, stroke_style);
+            rt.SetTransform(&prev);
             let p_tip = D2D_POINT_2F { x: cx - 5.2, y: cy - 2.6 };
-            let p_tail = D2D_POINT_2F { x: cx - 3.2, y: cy + 5.2 };
-            if let Ok(arc_geo) = factory.CreatePathGeometry() {
-                if let Ok(sink) = arc_geo.Open() {
-                    sink.BeginFigure(p_tip, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: p_tail,
-                        size: D2D_SIZE_F { width: r, height: r },
-                        rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        arcSize: D2D1_ARC_SIZE_LARGE,
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    let _ = sink.Close();
-                    rt.DrawGeometry(&arc_geo, brush, 1.9, stroke_style);
-                }
-            }
-            // Arrowhead wings at tip pointing counter-clockwise
             rt.DrawLine(p_tip, D2D_POINT_2F { x: p_tip.x, y: p_tip.y - 3.8 }, brush, 1.9, stroke_style);
             rt.DrawLine(p_tip, D2D_POINT_2F { x: p_tip.x + 3.8, y: p_tip.y }, brush, 1.9, stroke_style);
         }
         FeatherIcon::Redo => {
-            // 75% (270-degree) circular clockwise arrow
-            let r = 6.0;
+            let mut prev = Matrix3x2::default();
+            rt.GetTransform(&mut prev);
+            rt.SetTransform(&Matrix3x2::translation(cx, cy));
+            rt.DrawGeometry(&geos.redo_arc, brush, 1.9, stroke_style);
+            rt.SetTransform(&prev);
             let p_tip = D2D_POINT_2F { x: cx + 5.2, y: cy - 2.6 };
-            let p_tail = D2D_POINT_2F { x: cx + 3.2, y: cy + 5.2 };
-            if let Ok(arc_geo) = factory.CreatePathGeometry() {
-                if let Ok(sink) = arc_geo.Open() {
-                    sink.BeginFigure(p_tip, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: p_tail,
-                        size: D2D_SIZE_F { width: r, height: r },
-                        rotationAngle: 0.0,
-                        sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
-                        arcSize: D2D1_ARC_SIZE_LARGE,
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    let _ = sink.Close();
-                    rt.DrawGeometry(&arc_geo, brush, 1.9, stroke_style);
-                }
-            }
-            // Arrowhead wings at tip pointing clockwise
             rt.DrawLine(p_tip, D2D_POINT_2F { x: p_tip.x, y: p_tip.y - 3.8 }, brush, 1.9, stroke_style);
             rt.DrawLine(p_tip, D2D_POINT_2F { x: p_tip.x - 3.8, y: p_tip.y }, brush, 1.9, stroke_style);
         }
@@ -1506,24 +1632,11 @@ unsafe fn draw_feather_icon(
             rt.DrawLine(D2D_POINT_2F { x: cx + 5.0, y: cy - 5.0 }, D2D_POINT_2F { x: cx - 5.0, y: cy + 5.0 }, brush, 2.0, stroke_style);
         }
         FeatherIcon::Eye | FeatherIcon::EyeOff => {
-            if let Ok(eye_geo) = factory.CreatePathGeometry() {
-                if let Ok(sink) = eye_geo.Open() {
-                    sink.BeginFigure(D2D_POINT_2F { x: cx - 7.5, y: cy }, D2D1_FIGURE_BEGIN_HOLLOW);
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx - 3.5, y: cy - 5.5 },
-                        point2: D2D_POINT_2F { x: cx + 3.5, y: cy - 5.5 },
-                        point3: D2D_POINT_2F { x: cx + 7.5, y: cy },
-                    });
-                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: D2D_POINT_2F { x: cx + 3.5, y: cy + 5.5 },
-                        point2: D2D_POINT_2F { x: cx - 3.5, y: cy + 5.5 },
-                        point3: D2D_POINT_2F { x: cx - 7.5, y: cy },
-                    });
-                    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    let _ = sink.Close();
-                    rt.DrawGeometry(&eye_geo, brush, 1.7, stroke_style);
-                }
-            }
+            let mut prev = Matrix3x2::default();
+            rt.GetTransform(&mut prev);
+            rt.SetTransform(&Matrix3x2::translation(cx, cy));
+            rt.DrawGeometry(&geos.eye_outline, brush, 1.7, stroke_style);
+            rt.SetTransform(&prev);
             let pupil = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 2.3, radiusY: 2.3 };
             rt.DrawEllipse(&pupil, brush, 1.6, None);
             if matches!(icon, FeatherIcon::EyeOff) {

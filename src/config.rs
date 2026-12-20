@@ -347,6 +347,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_ui_theme() -> String {
+    "amber_navy".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub highlighter: HighlighterConfig,
@@ -356,6 +360,9 @@ pub struct AppConfig {
     /// Synchronize color across highlighter, laser, and drawing modes
     #[serde(default = "default_true")]
     pub sync_colors: bool,
+    /// UI theme palette: "amber_navy" (#0E1733 + #F98603) or "mono" (black & white)
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
 }
 
 impl Default for AppConfig {
@@ -366,6 +373,7 @@ impl Default for AppConfig {
             annotation: AnnotationConfig::default(),
             osd: OsdConfig::default(),
             sync_colors: true,
+            ui_theme: default_ui_theme(),
         }
     }
 }

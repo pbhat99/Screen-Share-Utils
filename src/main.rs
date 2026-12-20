@@ -11,6 +11,7 @@ mod renderer;
 mod settings_ui;
 mod toolbar;
 mod tray;
+mod ui_theme;
 
 use app::App;
 use windows::core::{w, PCWSTR};

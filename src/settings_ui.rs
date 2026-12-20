@@ -1,11 +1,13 @@
+use crate::color_names::{get_color_name, get_hex_string};
 use crate::config::AppConfig;
 use crate::renderer::enumerate_monitors;
+use crate::ui_theme::{self, BrushCache};
 
 use std::sync::{Arc, Mutex};
 use windows::core::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -15,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 static mut SETTINGS_INSTANCE: Option<Box<SettingsWindow>> = None;
 
 #[repr(C)]
-#[allow(non_snake_case)]
+#[allow(non_snake_case, clippy::upper_case_acronyms)]
 pub struct CHOOSECOLORW {
     pub lStructSize: u32,
     pub hwndOwner: HWND,
@@ -77,7 +79,8 @@ pub fn is_point_over_settings(pt: POINT) -> bool {
             if IsWindowVisible(s.hwnd).as_bool() {
                 let mut rect = RECT::default();
                 if GetWindowRect(s.hwnd, &mut rect).is_ok() {
-                    return pt.x >= rect.left && pt.x <= rect.right && pt.y >= rect.top && pt.y <= rect.bottom;
+                    return (rect.left..=rect.right).contains(&pt.x)
+                        && (rect.top..=rect.bottom).contains(&pt.y);
                 }
             }
         }
@@ -112,6 +115,123 @@ pub enum SettingsTab {
     Osd,
 }
 
+const ALL_TABS: [(SettingsTab, &str); 4] = [
+    (SettingsTab::Highlighter, "Highlighter"),
+    (SettingsTab::Laser, "Laser pointer"),
+    (SettingsTab::Annotation, "Drawing & tools"),
+    (SettingsTab::Osd, "Keystroke OSD"),
+];
+
+const FONT_FAMILIES: [&str; 5] = [
+    "Segoe UI",
+    "Arial",
+    "Consolas",
+    "Segoe Script",
+    "Times New Roman",
+];
+
+const OSD_POSITIONS: [(&str, &str); 9] = [
+    ("top_left", "Top left"),
+    ("top_center", "Top center"),
+    ("top_right", "Top right"),
+    ("middle_left", "Mid left"),
+    ("center", "Center"),
+    ("middle_right", "Mid right"),
+    ("bottom_left", "Bot left"),
+    ("bottom_center", "Bot center"),
+    ("bottom_right", "Bot right"),
+];
+
+const OSD_DEFAULT_BG_RGB: [f32; 3] = [0.08, 0.08, 0.10];
+
+// Shared 4px-grid layout geometry
+const PAD_X: f32 = 24.0;
+const CARD_X: f32 = 24.0;
+const CARD_W: f32 = 732.0;
+const IX: f32 = 44.0; // CARD_X + 20
+const CW: f32 = 692.0; // CARD_W - 40
+const COL_W: f32 = 336.0;
+const COL2_X: f32 = 400.0; // IX + COL_W + 20
+
+const TAB_Y: f32 = 64.0;
+const TAB_H: f32 = 36.0;
+const TAB_W: f32 = 177.0;
+const TAB_GAP: f32 = 8.0;
+
+const CARD_CUT: f32 = 12.0;
+const TAB_CUT: f32 = 8.0;
+const BTN_CUT: f32 = 7.0;
+const PILL_CUT: f32 = 6.0;
+const SWATCH_CUT: f32 = 5.0;
+const INPUT_CUT: f32 = 4.0;
+
+const SLIDER_VAL_BOX_W: f32 = 56.0;
+const SLIDER_UNIT_W: f32 = 24.0;
+const SLIDER_TRACK_H: f32 = 7.0;
+
+const CTRL_EDIT_EMOJI: usize = 1001;
+const CTRL_EDIT_SLIDER: usize = 1002;
+const EM_SETSEL_MSG: u32 = 0x00B1;
+const EM_SETCUEBANNER_MSG: u32 = 0x1501;
+
+const EMOJI_ROW_Y: f32 = 540.0;
+const EMOJI_SLOT_SIZE: f32 = 32.0;
+const EMOJI_SLOT_GAP: f32 = 6.0;
+const EMOJI_EDIT_X: i32 = 396;
+const EMOJI_EDIT_Y: i32 = 542;
+const EMOJI_EDIT_W: i32 = 120;
+const EMOJI_EDIT_H: i32 = 28;
+const ADD_EMOJI_X: f32 = 524.0;
+const ADD_EMOJI_W: f32 = 96.0;
+
+const EMOJI_STYLE_Y: f32 = 590.0;
+const EMOJI_STYLE_H: f32 = 30.0;
+const EMOJI_STYLE_BTNS: [(EmojiStyleMode, &str, f32, f32); 3] = [
+    (EmojiStyleMode::Color, "Color", 124.0, 84.0),
+    (EmojiStyleMode::Flat, "Flat", 216.0, 84.0),
+    (EmojiStyleMode::Outlined, "Outlined", 308.0, 92.0),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmojiStyleMode {
+    Color,
+    Flat,
+    Outlined,
+}
+
+impl EmojiStyleMode {
+    fn from_config(emoji_style: &str, emoji_filled: bool) -> Self {
+        if emoji_style == "color" {
+            Self::Color
+        } else if emoji_filled {
+            Self::Flat
+        } else {
+            Self::Outlined
+        }
+    }
+
+    fn to_config_pair(self) -> (&'static str, bool) {
+        match self {
+            Self::Color => ("color", true),
+            Self::Flat => ("flat", true),
+            Self::Outlined => ("flat", false),
+        }
+    }
+
+    fn description(self, invert_color: bool) -> &'static str {
+        match self {
+            Self::Color => "Original multicolor glyphs",
+            Self::Flat if invert_color => "Solid silhouette (invert active)",
+            Self::Flat => "Solid tint in drawing color",
+            Self::Outlined if invert_color => "Hollow outline (invert active)",
+            Self::Outlined => "Hollow tint in drawing color",
+        }
+    }
+}
+
+const THEME_BTN_RECT: D2D_RECT_F = D2D_RECT_F { left: 576.0, top: 16.0, right: 608.0, bottom: 48.0 };
+const RESET_RECT: D2D_RECT_F = D2D_RECT_F { left: 616.0, top: 16.0, right: 756.0, bottom: 48.0 };
+
 #[derive(Clone, Copy)]
 struct SliderSpec {
     label: &'static str,
@@ -129,20 +249,32 @@ struct SliderPlacement {
     w: f32,
 }
 
-const SLIDER_VAL_BOX_W: f32 = 56.0;
-const SLIDER_UNIT_W: f32 = 24.0;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoverTarget {
+    ThemeToggle,
+    Reset,
+    Cancel,
+    Apply,
+    Tab(SettingsTab),
+    SliderValue(usize),
+    SliderTrack(usize),
+    Button(usize),
+}
 
-const OSD_POSITIONS: [(&str, &str); 9] = [
-    ("top_left", "Top Left"),
-    ("top_center", "Top Center"),
-    ("top_right", "Top Right"),
-    ("middle_left", "Mid Left"),
-    ("center", "Center"),
-    ("middle_right", "Mid Right"),
-    ("bottom_left", "Bot Left"),
-    ("bottom_center", "Bot Center"),
-    ("bottom_right", "Bot Right"),
-];
+#[inline]
+fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    (r.left..=r.right).contains(&x) && (r.top..=r.bottom).contains(&y)
+}
+
+#[inline]
+fn make_rect(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
 
 pub fn parse_slider_input(raw: &str, min: f32, max: f32) -> Option<f32> {
     let cleaned: String = raw
@@ -157,13 +289,7 @@ pub fn parse_slider_input(raw: &str, min: f32, max: f32) -> Option<f32> {
     Some(parsed.clamp(min, max))
 }
 
-const CTRL_EDIT_EMOJI: usize = 1001;
-const CTRL_EDIT_SLIDER: usize = 1002;
-const EM_SETSEL_MSG: u32 = 0x00B1;
-const EMOJI_EDIT_X: i32 = 406;
-const EMOJI_EDIT_Y: i32 = 540;
-const EMOJI_EDIT_W: i32 = 116;
-const EMOJI_EDIT_H: i32 = 28;
+type EditWndProc = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
 static mut OLD_EMOJI_EDIT_WNDPROC: WNDPROC = None;
 static mut OLD_SLIDER_EDIT_WNDPROC: WNDPROC = None;
@@ -175,6 +301,7 @@ unsafe extern "system" fn emoji_edit_subclass_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     if msg == WM_KEYDOWN && wparam.0 == VK_RETURN.0 as usize {
+        #[allow(static_mut_refs)]
         if let Some(ref mut s) = SETTINGS_INSTANCE {
             s.add_emoji_from_input();
         }
@@ -191,12 +318,14 @@ unsafe extern "system" fn slider_edit_subclass_wndproc(
 ) -> LRESULT {
     if msg == WM_KEYDOWN {
         if wparam.0 == VK_RETURN.0 as usize || wparam.0 == VK_TAB.0 as usize {
+            #[allow(static_mut_refs)]
             if let Some(ref mut s) = SETTINGS_INSTANCE {
                 s.commit_slider_edit();
             }
             return LRESULT(0);
         }
         if wparam.0 == VK_ESCAPE.0 as usize {
+            #[allow(static_mut_refs)]
             if let Some(ref mut s) = SETTINGS_INSTANCE {
                 s.cancel_slider_edit();
             }
@@ -216,6 +345,14 @@ pub struct SettingsWindow {
     d2d_factory: ID2D1Factory,
     _dwrite_factory: IDWriteFactory,
     render_target: Option<ID2D1HwndRenderTarget>,
+    brushes: BrushCache,
+    round_stroke: Option<ID2D1StrokeStyle>,
+
+    edit_bg_brush: HBRUSH,
+    edit_bg_colorref: u32,
+    edit_text_colorref: u32,
+    hfont_ui: HFONT,
+    hfont_emoji: HFONT,
 
     text_format_title: IDWriteTextFormat,
     text_format_heading: IDWriteTextFormat,
@@ -223,27 +360,53 @@ pub struct SettingsWindow {
     text_format_value: IDWriteTextFormat,
     text_format_small: IDWriteTextFormat,
     text_format_emoji: IDWriteTextFormat,
-    text_format_tab: IDWriteTextFormat,
+    text_format_center: IDWriteTextFormat,
 
     active_tab: SettingsTab,
     width: u32,
     height: u32,
     is_dragging_slider: Option<usize>,
     editing_slider_id: Option<usize>,
+    hover_target: Option<HoverTarget>,
+    cached_monitors: Vec<(String, String)>,
+
     pub saved_config: AppConfig,
     pub has_unapplied_changes: bool,
 }
 
-impl SettingsWindow {
-    pub fn open(config: Arc<Mutex<AppConfig>>, on_change: Option<Box<dyn Fn() + Send + 'static>>) -> Result<()> {
+impl Drop for SettingsWindow {
+    fn drop(&mut self) {
         unsafe {
+            if !self.edit_bg_brush.0.is_null() {
+                let _ = DeleteObject(self.edit_bg_brush);
+            }
+            if !self.hfont_ui.0.is_null() {
+                let _ = DeleteObject(self.hfont_ui);
+            }
+            if !self.hfont_emoji.0.is_null() {
+                let _ = DeleteObject(self.hfont_emoji);
+            }
+        }
+    }
+}
+
+impl SettingsWindow {
+    pub fn open(
+        config: Arc<Mutex<AppConfig>>,
+        on_change: Option<Box<dyn Fn() + Send + 'static>>,
+    ) -> Result<()> {
+        unsafe {
+            #[allow(static_mut_refs)]
             if let Some(ref mut instance) = SETTINGS_INSTANCE {
                 if IsWindow(instance.hwnd).as_bool() {
                     instance.cancel_slider_edit();
+                    instance.cached_monitors = Self::build_monitor_options();
                     if let Ok(c) = instance.config.lock() {
                         instance.saved_config = c.clone();
                     }
+                    instance.sync_edit_brush();
                     instance.has_unapplied_changes = false;
+                    instance.hover_target = None;
                     let _ = ShowWindow(instance.hwnd, SW_SHOWNORMAL);
                     let _ = SetForegroundWindow(instance.hwnd);
                     instance.update_tab_visibility();
@@ -253,28 +416,27 @@ impl SettingsWindow {
                 }
             }
 
-            let instance = GetModuleHandleW(None)?;
+            let hinst = GetModuleHandleW(None)?;
             let class_name = w!("ScreenToolsSettingsClass");
-
-            let dark_brush = CreateSolidBrush(COLORREF(0x001D1614));
+            let bg_brush = CreateSolidBrush(COLORREF(0x0033170E));
             let wnd_class = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(settings_wndproc),
-                hInstance: instance.into(),
+                hInstance: hinst.into(),
                 hCursor: LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default(),
-                hbrBackground: dark_brush,
+                hbrBackground: bg_brush,
                 lpszClassName: class_name,
                 ..Default::default()
             };
             let _ = RegisterClassExW(&wnd_class);
 
-            let width = 780;
+            let width: i32 = 780;
             let primary_w = GetSystemMetrics(SM_CXSCREEN);
             let primary_h = GetSystemMetrics(SM_CYSCREEN);
-            let height = 750.min((primary_h - 32).max(660));
-            let x = (primary_w - width as i32) / 2;
-            let y = (primary_h - height as i32) / 2;
+            let height: i32 = 748.min((primary_h - 32).max(664));
+            let x = (primary_w - width) / 2;
+            let y = (primary_h - height) / 2;
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST,
@@ -283,15 +445,14 @@ impl SettingsWindow {
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
                 x,
                 y,
-                width as i32,
-                height as i32,
+                width,
+                height,
                 HWND::default(),
                 HMENU::default(),
-                instance,
+                hinst,
                 None,
             )?;
 
-            // Custom Emoji EDIT box
             let hwnd_edit_emoji = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
@@ -303,7 +464,7 @@ impl SettingsWindow {
                 EMOJI_EDIT_H,
                 hwnd,
                 HMENU(CTRL_EDIT_EMOJI as _),
-                instance,
+                hinst,
                 None,
             )?;
 
@@ -324,14 +485,19 @@ impl SettingsWindow {
                 w!("Segoe UI Emoji"),
             );
             let _ = SendMessageW(hwnd_edit_emoji, WM_SETFONT, WPARAM(hfont_emoji.0 as usize), LPARAM(1));
-            let _ = SendMessageW(hwnd_edit_emoji, 0x1501, WPARAM(1), LPARAM(w!("Paste emoji...").as_ptr() as _));
-            OLD_EMOJI_EDIT_WNDPROC = Some(std::mem::transmute(SetWindowLongPtrW(
+            let _ = SendMessageW(
+                hwnd_edit_emoji,
+                EM_SETCUEBANNER_MSG,
+                WPARAM(1),
+                LPARAM(w!("Paste emoji").as_ptr() as _),
+            );
+            let prev_emoji_proc = SetWindowLongPtrW(
                 hwnd_edit_emoji,
                 GWLP_WNDPROC,
                 emoji_edit_subclass_wndproc as *const () as usize as isize,
-            )));
+            );
+            OLD_EMOJI_EDIT_WNDPROC = Some(std::mem::transmute::<isize, EditWndProc>(prev_emoji_proc));
 
-            // Shared numeric slider EDIT box (positioned on click over any slider value box)
             let hwnd_edit_slider = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("EDIT"),
@@ -339,59 +505,63 @@ impl SettingsWindow {
                 WS_CHILD | WS_BORDER | WINDOW_STYLE((ES_AUTOHSCROLL | ES_RIGHT) as u32),
                 0,
                 0,
-                56,
+                SLIDER_VAL_BOX_W as i32,
                 22,
                 hwnd,
                 HMENU(CTRL_EDIT_SLIDER as _),
-                instance,
+                hinst,
                 None,
             )?;
 
-            let hfont_ui = CreateFontW(
-                16,
-                0,
-                0,
-                0,
-                400,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                5,
-                0,
-                w!("Segoe UI"),
-            );
+            let hfont_ui = CreateFontW(15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI"));
             let _ = SendMessageW(hwnd_edit_slider, WM_SETFONT, WPARAM(hfont_ui.0 as usize), LPARAM(1));
-            OLD_SLIDER_EDIT_WNDPROC = Some(std::mem::transmute(SetWindowLongPtrW(
+            let prev_slider_proc = SetWindowLongPtrW(
                 hwnd_edit_slider,
                 GWLP_WNDPROC,
                 slider_edit_subclass_wndproc as *const () as usize as isize,
-            )));
+            );
+            OLD_SLIDER_EDIT_WNDPROC = Some(std::mem::transmute::<isize, EditWndProc>(prev_slider_proc));
 
+            let saved_config = config.lock().map(|c| c.clone()).unwrap_or_default();
+            let init_pal = ui_theme::theme_palette(&saved_config.ui_theme);
+            let edit_bg_brush = CreateSolidBrush(COLORREF(init_pal.edit_bg_colorref));
             crate::tray::apply_theme_to_menu(hwnd);
 
             let d2d_factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
+            let round_stroke = d2d_factory
+                .CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        miterLimit: 1.0,
+                        dashStyle: D2D1_DASH_STYLE_SOLID,
+                        dashOffset: 0.0,
+                    },
+                    None,
+                )
+                .ok();
+
             let text_format_title = dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                17.0,
+                18.0,
                 w!("en-US"),
             )?;
 
             let text_format_heading = dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_WEIGHT_MEDIUM,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                12.5,
+                13.0,
                 w!("en-US"),
             )?;
 
@@ -423,7 +593,7 @@ impl SettingsWindow {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 DWRITE_FONT_STYLE_NORMAL,
                 DWRITE_FONT_STRETCH_NORMAL,
-                11.0,
+                11.5,
                 w!("en-US"),
             )?;
 
@@ -436,8 +606,10 @@ impl SettingsWindow {
                 17.0,
                 w!("en-US"),
             )?;
+            let _ = text_format_emoji.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = text_format_emoji.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-            let text_format_tab = dwrite_factory.CreateTextFormat(
+            let text_format_center = dwrite_factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_NORMAL,
@@ -446,14 +618,10 @@ impl SettingsWindow {
                 12.5,
                 w!("en-US"),
             )?;
-            let _ = text_format_tab.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            let _ = text_format_tab.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = text_format_center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = text_format_center.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
-            let saved_config = if let Ok(c) = config.lock() {
-                c.clone()
-            } else {
-                AppConfig::default()
-            };
+            let cached_monitors = Self::build_monitor_options();
 
             let mut win = Box::new(Self {
                 hwnd,
@@ -464,18 +632,27 @@ impl SettingsWindow {
                 d2d_factory,
                 _dwrite_factory: dwrite_factory,
                 render_target: None,
+                brushes: BrushCache::new(),
+                round_stroke,
+                edit_bg_brush,
+                edit_bg_colorref: init_pal.edit_bg_colorref,
+                edit_text_colorref: init_pal.edit_text_colorref,
+                hfont_ui,
+                hfont_emoji,
                 text_format_title,
                 text_format_heading,
                 text_format_body,
                 text_format_value,
                 text_format_small,
                 text_format_emoji,
-                text_format_tab,
+                text_format_center,
                 active_tab: SettingsTab::Highlighter,
                 width: width as u32,
                 height: height as u32,
                 is_dragging_slider: None,
                 editing_slider_id: None,
+                hover_target: None,
+                cached_monitors,
                 saved_config,
                 has_unapplied_changes: false,
             });
@@ -516,6 +693,7 @@ impl SettingsWindow {
             };
 
             let rt = self.d2d_factory.CreateHwndRenderTarget(&props, &hwnd_props)?;
+            self.brushes.clear();
             self.render_target = Some(rt);
         }
         Ok(())
@@ -534,39 +712,55 @@ impl SettingsWindow {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(self.hwnd_edit_emoji, SW_SHOW);
-                let _ = InvalidateRect(self.hwnd_edit_emoji, None, TRUE);
             } else {
                 let _ = ShowWindow(self.hwnd_edit_emoji, SW_HIDE);
             }
         }
     }
 
+    fn build_monitor_options() -> Vec<(String, String)> {
+        let mut opts = vec![
+            ("active".to_string(), "Active (cursor)".to_string()),
+            ("primary".to_string(), "Primary display".to_string()),
+        ];
+        for m in enumerate_monitors().into_iter().take(4) {
+            let w = m.work_rect.right - m.work_rect.left;
+            let h = m.work_rect.bottom - m.work_rect.top;
+            let tag = if m.is_primary { " *" } else { "" };
+            opts.push((
+                format!("monitor_{}", m.index),
+                format!("Display {}{} ({}×{})", m.index + 1, tag, w, h),
+            ));
+        }
+        opts
+    }
+
     fn slider_spec(id: usize, cfg: &AppConfig) -> Option<SliderSpec> {
         let min_w = cfg.annotation.min_stroke_width.min(cfg.annotation.max_stroke_width - 1.0);
         let max_w = cfg.annotation.max_stroke_width.max(min_w + 1.0);
         match id {
-            1 => Some(SliderSpec { label: "Size / Diameter", unit: "px", min: 10.0, max: 100.0, decimals: 0 }),
-            2 => Some(SliderSpec { label: "Edge Softness / Feather", unit: "%", min: 0.0, max: 100.0, decimals: 0 }),
-            3 => Some(SliderSpec { label: "Glow Opacity", unit: "%", min: 10.0, max: 100.0, decimals: 0 }),
+            1 => Some(SliderSpec { label: "Size / diameter", unit: "px", min: 10.0, max: 100.0, decimals: 0 }),
+            2 => Some(SliderSpec { label: "Edge softness", unit: "%", min: 0.0, max: 100.0, decimals: 0 }),
+            3 => Some(SliderSpec { label: "Glow opacity", unit: "%", min: 10.0, max: 100.0, decimals: 0 }),
 
-            10 => Some(SliderSpec { label: "Trail Duration", unit: "ms", min: 200.0, max: 2000.0, decimals: 0 }),
-            11 => Some(SliderSpec { label: "Laser Dot Radius", unit: "px", min: 3.0, max: 20.0, decimals: 1 }),
+            10 => Some(SliderSpec { label: "Trail duration", unit: "ms", min: 200.0, max: 2000.0, decimals: 0 }),
+            11 => Some(SliderSpec { label: "Dot radius", unit: "px", min: 3.0, max: 20.0, decimals: 1 }),
 
-            20 => Some(SliderSpec { label: "Active Stroke Width", unit: "px", min: min_w, max: max_w, decimals: 1 }),
-            21 => Some(SliderSpec { label: "Min Stroke Width (0%)", unit: "px", min: 0.5, max: 10.0, decimals: 1 }),
-            22 => Some(SliderSpec { label: "Max Stroke Width (100%)", unit: "px", min: 15.0, max: 60.0, decimals: 1 }),
-            23 => Some(SliderSpec { label: "Control Panel Opacity", unit: "%", min: 40.0, max: 100.0, decimals: 0 }),
-            24 => Some(SliderSpec { label: "Active Tool Opacity", unit: "%", min: 5.0, max: 100.0, decimals: 0 }),
-            25 => Some(SliderSpec { label: "Text Font Size", unit: "pt", min: 12.0, max: 72.0, decimals: 0 }),
-            26 => Some(SliderSpec { label: "Dashed Hyphen Width", unit: "px", min: 0.0, max: 10.0, decimals: 1 }),
-            27 => Some(SliderSpec { label: "Edge Softness (Brush/Burn)", unit: "%", min: 0.0, max: 100.0, decimals: 0 }),
+            20 => Some(SliderSpec { label: "Active stroke width", unit: "px", min: min_w, max: max_w, decimals: 1 }),
+            21 => Some(SliderSpec { label: "Min stroke width", unit: "px", min: 0.5, max: 10.0, decimals: 1 }),
+            22 => Some(SliderSpec { label: "Max stroke width", unit: "px", min: 15.0, max: 60.0, decimals: 1 }),
+            23 => Some(SliderSpec { label: "Panel opacity", unit: "%", min: 40.0, max: 100.0, decimals: 0 }),
+            24 => Some(SliderSpec { label: "Tool opacity", unit: "%", min: 5.0, max: 100.0, decimals: 0 }),
+            25 => Some(SliderSpec { label: "Font size", unit: "pt", min: 12.0, max: 72.0, decimals: 0 }),
+            26 => Some(SliderSpec { label: "Dashed hyphen width", unit: "px", min: 0.0, max: 10.0, decimals: 1 }),
+            27 => Some(SliderSpec { label: "Brush edge softness", unit: "%", min: 0.0, max: 100.0, decimals: 0 }),
 
-            31 => Some(SliderSpec { label: "Stay Duration", unit: "ms", min: 500.0, max: 5000.0, decimals: 0 }),
-            32 => Some(SliderSpec { label: "Fade Duration", unit: "ms", min: 100.0, max: 1000.0, decimals: 0 }),
-            33 => Some(SliderSpec { label: "Badge Font Size", unit: "pt", min: 16.0, max: 44.0, decimals: 0 }),
-            34 => Some(SliderSpec { label: "Corner Roundness", unit: "px", min: 0.0, max: 25.0, decimals: 0 }),
-            35 => Some(SliderSpec { label: "Background Opacity", unit: "%", min: 10.0, max: 100.0, decimals: 0 }),
-            36 => Some(SliderSpec { label: "Screen Edge Offset", unit: "px", min: 0.0, max: 200.0, decimals: 0 }),
+            31 => Some(SliderSpec { label: "Stay duration", unit: "ms", min: 500.0, max: 5000.0, decimals: 0 }),
+            32 => Some(SliderSpec { label: "Fade duration", unit: "ms", min: 100.0, max: 1000.0, decimals: 0 }),
+            33 => Some(SliderSpec { label: "Badge font size", unit: "pt", min: 16.0, max: 44.0, decimals: 0 }),
+            34 => Some(SliderSpec { label: "Corner roundness", unit: "px", min: 0.0, max: 25.0, decimals: 0 }),
+            35 => Some(SliderSpec { label: "Background opacity", unit: "%", min: 10.0, max: 100.0, decimals: 0 }),
+            36 => Some(SliderSpec { label: "Screen edge offset", unit: "px", min: 0.0, max: 200.0, decimals: 0 }),
             _ => None,
         }
     }
@@ -656,58 +850,62 @@ impl SettingsWindow {
     }
 
     fn tab_sliders(tab: SettingsTab) -> Vec<SliderPlacement> {
-        let ix = 44.0f32;
-        let cw = 692.0f32;
-        let col_w = 334.0f32;
-        let col2_x = ix + col_w + 24.0;
         match tab {
             SettingsTab::Highlighter => vec![
-                SliderPlacement { id: 1, x: ix, y: 162.0, w: cw },
-                SliderPlacement { id: 2, x: ix, y: 208.0, w: cw },
-                SliderPlacement { id: 3, x: ix, y: 254.0, w: cw },
+                SliderPlacement { id: 1, x: IX, y: 164.0, w: CW },
+                SliderPlacement { id: 2, x: IX, y: 212.0, w: CW },
+                SliderPlacement { id: 3, x: IX, y: 260.0, w: CW },
             ],
             SettingsTab::Laser => vec![
-                SliderPlacement { id: 10, x: ix, y: 148.0, w: cw },
-                SliderPlacement { id: 11, x: ix, y: 194.0, w: cw },
+                SliderPlacement { id: 10, x: IX, y: 152.0, w: CW },
+                SliderPlacement { id: 11, x: IX, y: 200.0, w: CW },
             ],
             SettingsTab::Annotation => vec![
-                SliderPlacement { id: 23, x: ix, y: 156.0, w: col_w },
-                SliderPlacement { id: 24, x: col2_x, y: 156.0, w: col_w },
-                SliderPlacement { id: 20, x: ix, y: 200.0, w: col_w },
-                SliderPlacement { id: 27, x: col2_x, y: 200.0, w: col_w },
-                SliderPlacement { id: 21, x: ix, y: 244.0, w: col_w },
-                SliderPlacement { id: 22, x: col2_x, y: 244.0, w: col_w },
-                SliderPlacement { id: 26, x: ix, y: 288.0, w: col_w },
-                SliderPlacement { id: 25, x: ix, y: 422.0, w: col_w },
+                SliderPlacement { id: 23, x: IX, y: 160.0, w: COL_W },
+                SliderPlacement { id: 24, x: COL2_X, y: 160.0, w: COL_W },
+                SliderPlacement { id: 20, x: IX, y: 204.0, w: COL_W },
+                SliderPlacement { id: 27, x: COL2_X, y: 204.0, w: COL_W },
+                SliderPlacement { id: 21, x: IX, y: 248.0, w: COL_W },
+                SliderPlacement { id: 22, x: COL2_X, y: 248.0, w: COL_W },
+                SliderPlacement { id: 26, x: IX, y: 292.0, w: COL_W },
+                SliderPlacement { id: 25, x: IX, y: 424.0, w: COL_W },
             ],
             SettingsTab::Osd => vec![
-                SliderPlacement { id: 31, x: ix, y: 156.0, w: col_w },
-                SliderPlacement { id: 32, x: col2_x, y: 156.0, w: col_w },
-                SliderPlacement { id: 33, x: ix, y: 204.0, w: col_w },
-                SliderPlacement { id: 34, x: col2_x, y: 204.0, w: col_w },
-                SliderPlacement { id: 35, x: ix, y: 286.0, w: cw },
-                SliderPlacement { id: 36, x: 368.0, y: 428.0, w: 368.0 },
+                SliderPlacement { id: 31, x: IX, y: 160.0, w: COL_W },
+                SliderPlacement { id: 32, x: COL2_X, y: 160.0, w: COL_W },
+                SliderPlacement { id: 33, x: IX, y: 208.0, w: COL_W },
+                SliderPlacement { id: 34, x: COL2_X, y: 208.0, w: COL_W },
+                SliderPlacement { id: 35, x: IX, y: 292.0, w: CW },
+                SliderPlacement { id: 36, x: 368.0, y: 432.0, w: 368.0 },
             ],
         }
     }
 
+    fn footer_rects(&self) -> (f32, D2D_RECT_F, D2D_RECT_F) {
+        let footer_y = (self.height as f32 - 48.0).max(648.0);
+        let btn_h = 32.0;
+        let apply_w = 108.0;
+        let cancel_w = 92.0;
+        let apply_x = self.width as f32 - PAD_X - apply_w;
+        let cancel_x = apply_x - 12.0 - cancel_w;
+        (
+            footer_y,
+            make_rect(cancel_x, footer_y, cancel_w, btn_h),
+            make_rect(apply_x, footer_y, apply_w, btn_h),
+        )
+    }
+
     fn begin_slider_edit(&mut self, sp: SliderPlacement) {
         self.commit_slider_edit();
-        let val_str = if let Ok(c) = self.config.lock() {
-            if let Some(spec) = Self::slider_spec(sp.id, &c) {
-                Self::format_slider_number(&spec, Self::get_slider_value(sp.id, &c))
-            } else {
-                return;
-            }
-        } else {
-            return;
+        let val_str = {
+            let Ok(c) = self.config.lock() else { return };
+            let Some(spec) = Self::slider_spec(sp.id, &c) else { return };
+            Self::format_slider_number(&spec, Self::get_slider_value(sp.id, &c))
         };
 
         self.editing_slider_id = Some(sp.id);
         let box_x = (sp.x + sp.w - SLIDER_UNIT_W - SLIDER_VAL_BOX_W).round() as i32;
         let box_y = sp.y.round() as i32;
-        let box_w = SLIDER_VAL_BOX_W as i32;
-        let box_h = 21;
 
         unsafe {
             let wide: Vec<u16> = val_str.encode_utf16().chain(Some(0)).collect();
@@ -717,8 +915,8 @@ impl SettingsWindow {
                 HWND::default(),
                 box_x,
                 box_y,
-                box_w,
-                box_h,
+                SLIDER_VAL_BOX_W as i32,
+                22,
                 SWP_NOZORDER,
             );
             let _ = ShowWindow(self.hwnd_edit_slider, SW_SHOW);
@@ -744,7 +942,6 @@ impl SettingsWindow {
                         if let Some(spec) = Self::slider_spec(slider_id, &c) {
                             if let Some(clamped) = parse_slider_input(&text, spec.min, spec.max) {
                                 Self::set_slider_value(slider_id, &mut c, clamped);
-                                let _ = c.save();
                                 updated = true;
                             }
                         }
@@ -771,8 +968,27 @@ impl SettingsWindow {
         }
     }
 
+    fn sync_edit_brush(&mut self) {
+        let pal = self
+            .config
+            .lock()
+            .map(|c| ui_theme::theme_palette(&c.ui_theme))
+            .unwrap_or(&ui_theme::AMBER_NAVY_PALETTE);
+        if self.edit_bg_colorref != pal.edit_bg_colorref {
+            unsafe {
+                if !self.edit_bg_brush.0.is_null() {
+                    let _ = DeleteObject(self.edit_bg_brush);
+                }
+                self.edit_bg_brush = CreateSolidBrush(COLORREF(pal.edit_bg_colorref));
+            }
+            self.edit_bg_colorref = pal.edit_bg_colorref;
+        }
+        self.edit_text_colorref = pal.edit_text_colorref;
+    }
+
     pub fn apply_changes(&mut self) {
         self.commit_slider_edit();
+        self.sync_edit_brush();
         if let Ok(c) = self.config.lock() {
             let _ = c.save();
             self.saved_config = c.clone();
@@ -789,8 +1005,8 @@ impl SettingsWindow {
         if self.has_unapplied_changes {
             if let Ok(mut c) = self.config.lock() {
                 *c = self.saved_config.clone();
-                let _ = c.save();
             }
+            self.sync_edit_brush();
             self.has_unapplied_changes = false;
             if let Some(ref cb) = self.on_change {
                 cb();
@@ -818,242 +1034,362 @@ impl SettingsWindow {
                 return;
             }
 
+            let mut changed = false;
             if let Ok(mut c) = self.config.lock() {
-                if c.annotation.custom_emojis.len() >= 9 {
-                    return;
+                if c.annotation.custom_emojis.len() < 9 {
+                    let emoji_str = trimmed.to_string();
+                    if !c.annotation.custom_emojis.iter().any(|e| e == &emoji_str) {
+                        c.annotation.custom_emojis.push(emoji_str.clone());
+                    }
+                    c.annotation.selected_emoji = emoji_str;
+                    changed = true;
                 }
-                let emoji_str = trimmed.to_string();
-                if !c.annotation.custom_emojis.iter().any(|e| e == &emoji_str) {
-                    c.annotation.custom_emojis.push(emoji_str.clone());
-                }
-                c.annotation.selected_emoji = emoji_str;
-                let _ = c.save();
             }
 
-            let _ = SetWindowTextW(self.hwnd_edit_emoji, w!(""));
-            self.notify_change();
+            if changed {
+                let _ = SetWindowTextW(self.hwnd_edit_emoji, w!(""));
+                self.notify_change();
+            }
         }
     }
 
-    fn footer_y(&self) -> f32 {
-        (self.height as f32 - 48.0).max(648.0)
+    fn hit_test_hover(&self, x: f32, y: f32) -> Option<HoverTarget> {
+        let (_, cancel_rect, apply_rect) = self.footer_rects();
+        if rect_contains(THEME_BTN_RECT, x, y) {
+            return Some(HoverTarget::ThemeToggle);
+        }
+        if rect_contains(RESET_RECT, x, y) {
+            return Some(HoverTarget::Reset);
+        }
+        if rect_contains(cancel_rect, x, y) {
+            return Some(HoverTarget::Cancel);
+        }
+        if rect_contains(apply_rect, x, y) {
+            return Some(HoverTarget::Apply);
+        }
+
+        for (i, (tab, _)) in ALL_TABS.iter().enumerate() {
+            let r = make_rect(PAD_X + i as f32 * (TAB_W + TAB_GAP), TAB_Y, TAB_W, TAB_H);
+            if rect_contains(r, x, y) {
+                return Some(HoverTarget::Tab(*tab));
+            }
+        }
+
+        for sp in Self::tab_sliders(self.active_tab) {
+            let val_rect = make_rect(
+                sp.x + sp.w - SLIDER_UNIT_W - SLIDER_VAL_BOX_W,
+                sp.y,
+                SLIDER_VAL_BOX_W,
+                22.0,
+            );
+            if rect_contains(val_rect, x, y) {
+                return Some(HoverTarget::SliderValue(sp.id));
+            }
+            let track_rect = make_rect(sp.x, sp.y + 20.0, sp.w, 18.0);
+            if rect_contains(track_rect, x, y) {
+                return Some(HoverTarget::SliderTrack(sp.id));
+            }
+        }
+
+        match self.active_tab {
+            SettingsTab::Highlighter => {
+                if rect_contains(make_rect(IX + 8.0 * 44.0 + 4.0, 388.0, 112.0, 32.0), x, y) {
+                    return Some(HoverTarget::Button(1));
+                }
+            }
+            SettingsTab::Laser => {
+                let synced = self.config.lock().map(|c| c.sync_colors).unwrap_or(false);
+                if !synced && rect_contains(make_rect(IX + 8.0 * 44.0 + 4.0, 320.0, 112.0, 32.0), x, y) {
+                    return Some(HoverTarget::Button(2));
+                }
+            }
+            SettingsTab::Annotation => {
+                for f_idx in 0..FONT_FAMILIES.len() {
+                    if rect_contains(make_rect(IX + f_idx as f32 * 140.0, 380.0, 132.0, 28.0), x, y) {
+                        return Some(HoverTarget::Button(10 + f_idx));
+                    }
+                }
+                if rect_contains(make_rect(ADD_EMOJI_X, EMOJI_ROW_Y + 2.0, ADD_EMOJI_W, 28.0), x, y) {
+                    return Some(HoverTarget::Button(20));
+                }
+                for (idx, &(_, _, bx, bw)) in EMOJI_STYLE_BTNS.iter().enumerate() {
+                    if rect_contains(make_rect(bx, EMOJI_STYLE_Y, bw, EMOJI_STYLE_H), x, y) {
+                        return Some(HoverTarget::Button(21 + idx));
+                    }
+                }
+            }
+            SettingsTab::Osd => {
+                if rect_contains(make_rect(IX + 9.0 * 40.0 + 8.0, 360.0, 116.0, 32.0), x, y) {
+                    return Some(HoverTarget::Button(30));
+                }
+                for idx in 0..OSD_POSITIONS.len() {
+                    let col = (idx % 3) as f32;
+                    let row = (idx / 3) as f32;
+                    if rect_contains(make_rect(IX + col * 100.0, 460.0 + row * 40.0, 92.0, 32.0), x, y) {
+                        return Some(HoverTarget::Button(40 + idx));
+                    }
+                }
+                for idx in 0..self.cached_monitors.len().min(6) {
+                    let col = (idx % 2) as f32;
+                    let row = (idx / 2) as f32;
+                    if rect_contains(make_rect(368.0 + col * 188.0, 504.0 + row * 40.0, 180.0, 32.0), x, y) {
+                        return Some(HoverTarget::Button(60 + idx));
+                    }
+                }
+            }
+        }
+        None
     }
+
+    fn hit_swatch_index(x: f32, y: f32, start_x: f32, top_y: f32, size: f32, gap: f32, count: usize) -> Option<usize> {
+        if !(top_y..=top_y + size).contains(&y) {
+            return None;
+        }
+        (0..count).find(|&idx| {
+            let sx = start_x + idx as f32 * (size + gap);
+            (sx..=sx + size).contains(&x)
+        })
+    }
+
+    // =========================================================================
+    // Rendering (TR/BL Snipped Rectangle Futuristic HUD Theme)
+    // =========================================================================
 
     pub fn render(&mut self) -> Result<()> {
         if self.render_target.is_none() {
             self.create_render_target()?;
         }
-        self.update_tab_visibility();
-        let rt = self.render_target.as_ref().unwrap();
-
-        let cfg = if let Ok(c) = self.config.lock() {
-            c.clone()
-        } else {
+        let Some(hwnd_rt) = self.render_target.clone() else {
             return Ok(());
         };
+        let rt: ID2D1RenderTarget = hwnd_rt.cast()?;
+        let cfg = self.config.lock().map(|c| c.clone()).unwrap_or_default();
+        let pal = ui_theme::theme_palette(&cfg.ui_theme);
 
         unsafe {
             rt.BeginDraw();
-            // Calm slate dark background (#14161D)
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0.078, g: 0.086, b: 0.114, a: 1.0 }));
+            rt.Clear(Some(&pal.bg_canvas));
 
-            // 1. Header Bar
-            let title_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.92, g: 0.94, b: 0.97, a: 1.0 }, None)?;
+            // 1. Header
+            let title_brush = self.brushes.get(&rt, pal.text_primary)?;
             let title_wide: Vec<u16> = "ScreenTools".encode_utf16().collect();
             rt.DrawText(
                 &title_wide,
                 &self.text_format_title,
-                &D2D_RECT_F { left: 24.0, top: 14.0, right: 280.0, bottom: 38.0 },
+                &make_rect(PAD_X, 12.0, 300.0, 24.0),
                 &title_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            let sub_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.50, g: 0.54, b: 0.63, a: 1.0 }, None)?;
-            let sub_wide: Vec<u16> = "Preferences & Tool Customization".encode_utf16().collect();
+            let sub_brush = self.brushes.get(&rt, pal.text_muted)?;
+            let sub_wide: Vec<u16> = "Annotation, pointer, and overlay controls".encode_utf16().collect();
             rt.DrawText(
                 &sub_wide,
                 &self.text_format_small,
-                &D2D_RECT_F { left: 24.0, top: 38.0, right: 320.0, bottom: 54.0 },
+                &make_rect(PAD_X, 36.0, 360.0, 18.0),
                 &sub_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // Reset Defaults Button (Top Right: 616..756, 18..48)
-            let reset_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: 616.0, top: 18.0, right: 756.0, bottom: 48.0 },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let reset_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.118, g: 0.133, b: 0.176, a: 1.0 }, None)?;
-            let reset_border = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.18, g: 0.21, b: 0.28, a: 1.0 }, None)?;
-            let reset_txt = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.78, g: 0.82, b: 0.90, a: 1.0 }, None)?;
-            rt.FillRoundedRectangle(&reset_rect, &reset_bg);
-            rt.DrawRoundedRectangle(&reset_rect, &reset_border, 1.0, None);
-            let reset_wide: Vec<u16> = "↺ Reset Defaults".encode_utf16().collect();
+            // Theme toggle icon button (just before Reset defaults: Amber Navy <-> Monochrome)
+            let theme_hov = self.hover_target == Some(HoverTarget::ThemeToggle);
+            ui_theme::draw_snipped_box(
+                &rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                THEME_BTN_RECT,
+                BTN_CUT,
+                Some(if theme_hov { pal.bg_control_hover } else { pal.bg_control }),
+                Some((if theme_hov { pal.border_hover } else { pal.border_control }, 1.0)),
+            )?;
+            ui_theme::draw_theme_toggle_icon(
+                &rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                (THEME_BTN_RECT.left + THEME_BTN_RECT.right) * 0.5,
+                (THEME_BTN_RECT.top + THEME_BTN_RECT.bottom) * 0.5,
+                7.5,
+                pal,
+            )?;
+
+            // Reset defaults button (TR/BL snipped)
+            let reset_hov = self.hover_target == Some(HoverTarget::Reset);
+            ui_theme::draw_snipped_box(
+                &rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                RESET_RECT,
+                BTN_CUT,
+                Some(if reset_hov { pal.bg_control_hover } else { pal.bg_control }),
+                Some((if reset_hov { pal.border_hover } else { pal.border_control }, 1.0)),
+            )?;
+            let reset_brush = self.brushes.get(&rt, pal.text_primary)?;
+            let reset_wide: Vec<u16> = "Reset defaults".encode_utf16().collect();
             rt.DrawText(
                 &reset_wide,
-                &self.text_format_tab,
-                &reset_rect.rect,
-                &reset_txt,
+                &self.text_format_center,
+                &RESET_RECT,
+                &reset_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
 
-            // 2. Navigation Tabs (62..96)
-            let tabs = [
-                (SettingsTab::Highlighter, "Highlighter"),
-                (SettingsTab::Laser, "Laser Pointer"),
-                (SettingsTab::Annotation, "Drawing & Tools"),
-                (SettingsTab::Osd, "Keystroke OSD"),
-            ];
-
-            let tab_y = 62.0;
-            let tab_h = 34.0;
-            let tab_w = 177.0;
-            let tab_gap = 8.0;
-
-            for (i, (tab_type, tab_name)) in tabs.iter().enumerate() {
-                let tx = 24.0 + i as f32 * (tab_w + tab_gap);
-                let tab_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: tx, top: tab_y, right: tx + tab_w, bottom: tab_y + tab_h },
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                };
+            // 2. Navigation Tabs (TR/BL snipped)
+            for (i, (tab_type, tab_name)) in ALL_TABS.iter().enumerate() {
+                let r = make_rect(PAD_X + i as f32 * (TAB_W + TAB_GAP), TAB_Y, TAB_W, TAB_H);
                 let is_active = self.active_tab == *tab_type;
-                let (bg_col, brd_col, txt_col) = if is_active {
-                    (
-                        D2D1_COLOR_F { r: 0.16, g: 0.22, b: 0.36, a: 1.0 },
-                        D2D1_COLOR_F { r: 0.32, g: 0.50, b: 0.88, a: 1.0 },
-                        D2D1_COLOR_F { r: 0.94, g: 0.96, b: 1.0, a: 1.0 },
-                    )
+                let is_hov = self.hover_target == Some(HoverTarget::Tab(*tab_type));
+                let (bg, brd, txt) = if is_active {
+                    (pal.bg_active_tint, pal.accent_border, pal.text_primary)
+                } else if is_hov {
+                    (pal.bg_control_hover, pal.border_hover, pal.text_primary)
                 } else {
-                    (
-                        D2D1_COLOR_F { r: 0.102, g: 0.114, b: 0.149, a: 1.0 },
-                        D2D1_COLOR_F { r: 0.15, g: 0.17, b: 0.22, a: 1.0 },
-                        D2D1_COLOR_F { r: 0.64, g: 0.68, b: 0.77, a: 1.0 },
-                    )
+                    (pal.bg_surface, pal.border_subtle, pal.text_secondary)
                 };
-                let t_bg = rt.CreateSolidColorBrush(&bg_col, None)?;
-                let t_brd = rt.CreateSolidColorBrush(&brd_col, None)?;
-                let t_txt = rt.CreateSolidColorBrush(&txt_col, None)?;
-                rt.FillRoundedRectangle(&tab_rect, &t_bg);
-                rt.DrawRoundedRectangle(&tab_rect, &t_brd, if is_active { 1.3 } else { 1.0 }, None);
-
+                ui_theme::draw_snipped_box(
+                    &rt,
+                    &self.d2d_factory,
+                    &mut self.brushes,
+                    r,
+                    TAB_CUT,
+                    Some(bg),
+                    Some((brd, 1.0)),
+                )?;
+                if is_active {
+                    ui_theme::draw_chamfer_ticks(&rt, &mut self.brushes, r, TAB_CUT, pal.accent, 1.4)?;
+                }
+                let t_brush = self.brushes.get(&rt, txt)?;
                 let wide_tab: Vec<u16> = tab_name.encode_utf16().collect();
                 rt.DrawText(
                     &wide_tab,
-                    &self.text_format_tab,
-                    &tab_rect.rect,
-                    &t_txt,
+                    &self.text_format_center,
+                    &r,
+                    &t_brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
 
-            // 3. Tab Content
+            // 3. Active Tab Content
             match self.active_tab {
-                SettingsTab::Highlighter => self.render_highlighter_tab(rt, &cfg)?,
-                SettingsTab::Laser => self.render_laser_tab(rt, &cfg)?,
-                SettingsTab::Annotation => self.render_annotation_tab(rt, &cfg)?,
-                SettingsTab::Osd => self.render_osd_tab(rt, &cfg)?,
+                SettingsTab::Highlighter => self.render_highlighter_tab(&rt, &cfg, pal)?,
+                SettingsTab::Laser => self.render_laser_tab(&rt, &cfg, pal)?,
+                SettingsTab::Annotation => self.render_annotation_tab(&rt, &cfg, pal)?,
+                SettingsTab::Osd => self.render_osd_tab(&rt, &cfg, pal)?,
             }
 
             // 4. Footer Bar: Status + Cancel + Apply
-            let footer_y = self.footer_y();
-            let btn_h = 32.0;
-
-            let div_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.16, g: 0.18, b: 0.24, a: 1.0 }, None)?;
+            let (footer_y, cancel_rect, apply_rect) = self.footer_rects();
+            let div_brush = self.brushes.get(&rt, pal.border_subtle)?;
             rt.DrawLine(
-                D2D_POINT_2F { x: 24.0, y: footer_y - 12.0 },
-                D2D_POINT_2F { x: self.width as f32 - 24.0, y: footer_y - 12.0 },
+                D2D_POINT_2F { x: PAD_X, y: footer_y - 12.0 },
+                D2D_POINT_2F { x: self.width as f32 - PAD_X, y: footer_y - 12.0 },
                 &div_brush,
                 1.0,
                 None,
             );
 
-            let status_rect = D2D_RECT_F {
-                left: 24.0,
-                top: footer_y + 7.0,
-                right: 500.0,
-                bottom: footer_y + btn_h,
-            };
+            // Geometric status indicator (no unicode dots/checkmarks)
+            let status_rect = make_rect(PAD_X + 18.0, footer_y + 8.0, 460.0, 20.0);
             if self.has_unapplied_changes {
-                let pend_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.90, g: 0.72, b: 0.32, a: 1.0 }, None)?;
-                let pend_msg: Vec<u16> = "● Unsaved changes pending — click Apply to save".encode_utf16().collect();
-                rt.DrawText(&pend_msg, &self.text_format_small, &status_rect, &pend_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                ui_theme::draw_snipped_box(
+                    &rt,
+                    &self.d2d_factory,
+                    &mut self.brushes,
+                    make_rect(PAD_X, footer_y + 12.0, 8.0, 8.0),
+                    2.0,
+                    Some(pal.semantic_pending),
+                    None,
+                )?;
+                let b = self.brushes.get(&rt, pal.semantic_pending)?;
+                let msg: Vec<u16> = "Unsaved changes — click Apply to save".encode_utf16().collect();
+                rt.DrawText(&msg, &self.text_format_small, &status_rect, &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             } else {
-                let saved_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.45, g: 0.74, b: 0.56, a: 0.85 }, None)?;
-                let saved_msg: Vec<u16> = "✓ All settings applied".encode_utf16().collect();
-                rt.DrawText(&saved_msg, &self.text_format_small, &status_rect, &saved_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                ui_theme::draw_check_mark(
+                    &rt,
+                    &mut self.brushes,
+                    PAD_X + 5.0,
+                    footer_y + 16.0,
+                    pal.semantic_positive,
+                    self.round_stroke.as_ref(),
+                )?;
+                let b = self.brushes.get(&rt, pal.text_muted)?;
+                let msg: Vec<u16> = "All settings applied".encode_utf16().collect();
+                rt.DrawText(&msg, &self.text_format_small, &status_rect, &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             }
 
-            let apply_w = 108.0;
-            let cancel_w = 92.0;
-            let apply_x = self.width as f32 - 24.0 - apply_w;
-            let cancel_x = apply_x - 10.0 - cancel_w;
-
-            let cancel_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: cancel_x, top: footer_y, right: cancel_x + cancel_w, bottom: footer_y + btn_h },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let c_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.13, g: 0.15, b: 0.20, a: 1.0 }, None)?;
-            let c_brd = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.24, g: 0.27, b: 0.36, a: 1.0 }, None)?;
-            let c_txt = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.86, g: 0.89, b: 0.94, a: 1.0 }, None)?;
-            rt.FillRoundedRectangle(&cancel_rect, &c_bg);
-            rt.DrawRoundedRectangle(&cancel_rect, &c_brd, 1.0, None);
+            let cancel_hov = self.hover_target == Some(HoverTarget::Cancel);
+            ui_theme::draw_snipped_box(
+                &rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                cancel_rect,
+                BTN_CUT,
+                Some(if cancel_hov { pal.bg_control_hover } else { pal.bg_control }),
+                Some((if cancel_hov { pal.border_hover } else { pal.border_control }, 1.0)),
+            )?;
+            let c_brush = self.brushes.get(&rt, pal.text_primary)?;
             let cancel_lbl: Vec<u16> = "Cancel".encode_utf16().collect();
-            rt.DrawText(&cancel_lbl, &self.text_format_tab, &cancel_rect.rect, &c_txt, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            rt.DrawText(&cancel_lbl, &self.text_format_center, &cancel_rect, &c_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-            let apply_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: apply_x, top: footer_y, right: apply_x + apply_w, bottom: footer_y + btn_h },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let (a_bg_col, a_brd_col, a_txt_col) = if self.has_unapplied_changes {
+            let apply_hov = self.hover_target == Some(HoverTarget::Apply);
+            let (a_bg, a_brd, a_txt) = if self.has_unapplied_changes {
                 (
-                    D2D1_COLOR_F { r: 0.22, g: 0.45, b: 0.86, a: 1.0 },
-                    D2D1_COLOR_F { r: 0.40, g: 0.65, b: 0.98, a: 1.0 },
-                    D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    if apply_hov { pal.accent_text } else { pal.accent },
+                    pal.accent,
+                    pal.text_on_accent,
                 )
             } else {
-                (
-                    D2D1_COLOR_F { r: 0.12, g: 0.15, b: 0.22, a: 0.8 },
-                    D2D1_COLOR_F { r: 0.20, g: 0.24, b: 0.32, a: 0.8 },
-                    D2D1_COLOR_F { r: 0.52, g: 0.58, b: 0.68, a: 0.9 },
-                )
+                (pal.bg_disabled, pal.border_subtle, pal.text_muted)
             };
-            let a_bg = rt.CreateSolidColorBrush(&a_bg_col, None)?;
-            let a_brd = rt.CreateSolidColorBrush(&a_brd_col, None)?;
-            let a_txt = rt.CreateSolidColorBrush(&a_txt_col, None)?;
-            rt.FillRoundedRectangle(&apply_rect, &a_bg);
-            rt.DrawRoundedRectangle(&apply_rect, &a_brd, 1.2, None);
+            ui_theme::draw_snipped_box(
+                &rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                apply_rect,
+                BTN_CUT,
+                Some(a_bg),
+                Some((a_brd, 1.0)),
+            )?;
+            let a_brush = self.brushes.get(&rt, a_txt)?;
             let apply_lbl: Vec<u16> = (if self.has_unapplied_changes { "Apply" } else { "Applied" }).encode_utf16().collect();
-            rt.DrawText(&apply_lbl, &self.text_format_tab, &apply_rect.rect, &a_txt, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            rt.DrawText(&apply_lbl, &self.text_format_center, &apply_rect, &a_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
             rt.EndDraw(None, None)?;
         }
         Ok(())
     }
 
-    unsafe fn render_card(&self, rt: &ID2D1HwndRenderTarget, rect: D2D_RECT_F) -> Result<()> {
-        let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 10.0, radiusY: 10.0 };
-        let bg_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.102, g: 0.114, b: 0.149, a: 1.0 }, None)?;
-        let border_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.155, g: 0.175, b: 0.23, a: 1.0 }, None)?;
-        rt.FillRoundedRectangle(&rounded, &bg_brush);
-        rt.DrawRoundedRectangle(&rounded, &border_brush, 1.0, None);
-        Ok(())
+    unsafe fn render_card(&mut self, rt: &ID2D1RenderTarget, pal: &ui_theme::ThemePalette, rect: D2D_RECT_F) -> Result<()> {
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            rect,
+            CARD_CUT,
+            Some(pal.bg_surface),
+            Some((pal.border_subtle, 1.0)),
+        )?;
+        ui_theme::draw_chamfer_ticks(rt, &mut self.brushes, rect, CARD_CUT, pal.accent_dim, 1.2)
     }
 
-    unsafe fn render_section_title(&self, rt: &ID2D1HwndRenderTarget, title: &str, x: f32, y: f32, w: f32) -> Result<()> {
-        let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.72, g: 0.79, b: 0.92, a: 1.0 }, None)?;
+    unsafe fn render_section_title(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
+        title: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+    ) -> Result<()> {
+        let brush = self.brushes.get(rt, pal.text_primary)?;
         let wide: Vec<u16> = title.encode_utf16().collect();
         rt.DrawText(
             &wide,
             &self.text_format_heading,
-            &D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 20.0 },
+            &make_rect(x, y, w, 20.0),
             &brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
@@ -1061,167 +1397,195 @@ impl SettingsWindow {
         Ok(())
     }
 
-    unsafe fn render_slider_by_placement(&self, rt: &ID2D1HwndRenderTarget, cfg: &AppConfig, sp: SliderPlacement) -> Result<()> {
+    unsafe fn render_slider_by_placement(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
+        cfg: &AppConfig,
+        sp: SliderPlacement,
+    ) -> Result<()> {
         let Some(spec) = Self::slider_spec(sp.id, cfg) else {
             return Ok(());
         };
         let val = Self::get_slider_value(sp.id, cfg);
-        let span = (spec.max - spec.min).max(1e-4);
-        let frac = ((val - spec.min) / span).clamp(0.0, 1.0);
+        let frac = ((val - spec.min) / (spec.max - spec.min).max(1e-4)).clamp(0.0, 1.0);
         let val_str = Self::format_slider_number(&spec, val);
 
-        let text_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.85, g: 0.875, b: 0.925, a: 1.0 }, None)?;
-        let unit_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.50, g: 0.54, b: 0.62, a: 1.0 }, None)?;
-
         let box_x = sp.x + sp.w - SLIDER_UNIT_W - SLIDER_VAL_BOX_W;
+        let label_brush = self.brushes.get(rt, pal.text_secondary)?;
         let wide_label: Vec<u16> = spec.label.encode_utf16().collect();
-        let label_rect = D2D_RECT_F { left: sp.x, top: sp.y + 1.0, right: box_x - 8.0, bottom: sp.y + 21.0 };
-        rt.DrawText(&wide_label, &self.text_format_body, &label_rect, &text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(
+            &wide_label,
+            &self.text_format_body,
+            &make_rect(sp.x, sp.y + 1.0, box_x - sp.x - 8.0, 20.0),
+            &label_brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
 
-        // Editable numeric input pill
+        // Editable numeric value box (TR/BL snipped)
         let is_editing = self.editing_slider_id == Some(sp.id);
-        let val_box = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: box_x, top: sp.y, right: box_x + SLIDER_VAL_BOX_W, bottom: sp.y + 21.0 },
-            radiusX: 5.0,
-            radiusY: 5.0,
+        let is_val_hov = self.hover_target == Some(HoverTarget::SliderValue(sp.id));
+        let val_rect = make_rect(box_x, sp.y, SLIDER_VAL_BOX_W, 22.0);
+        let box_brd = if is_editing {
+            pal.accent
+        } else if is_val_hov {
+            pal.border_hover
+        } else {
+            pal.border_control
         };
-        let box_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.071, g: 0.078, b: 0.106, a: 1.0 }, None)?;
-        let box_brd = rt.CreateSolidColorBrush(
-            &if is_editing {
-                D2D1_COLOR_F { r: 0.30, g: 0.55, b: 0.96, a: 1.0 }
-            } else {
-                D2D1_COLOR_F { r: 0.17, g: 0.20, b: 0.27, a: 1.0 }
-            },
-            None,
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            val_rect,
+            INPUT_CUT,
+            Some(pal.bg_input),
+            Some((box_brd, if is_editing { 1.4 } else { 1.0 })),
         )?;
-        rt.FillRoundedRectangle(&val_box, &box_bg);
-        rt.DrawRoundedRectangle(&val_box, &box_brd, if is_editing { 1.4 } else { 1.0 }, None);
 
         if !is_editing {
-            let val_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.56, g: 0.74, b: 0.98, a: 1.0 }, None)?;
+            let val_brush = self.brushes.get(rt, pal.accent_text)?;
             let wide_val: Vec<u16> = val_str.encode_utf16().collect();
-            let text_pad = D2D_RECT_F {
-                left: val_box.rect.left + 4.0,
-                top: val_box.rect.top,
-                right: val_box.rect.right - 6.0,
-                bottom: val_box.rect.bottom,
-            };
-            rt.DrawText(&wide_val, &self.text_format_value, &text_pad, &val_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            rt.DrawText(
+                &wide_val,
+                &self.text_format_value,
+                &D2D_RECT_F {
+                    left: val_rect.left + 4.0,
+                    top: val_rect.top,
+                    right: val_rect.right - 6.0,
+                    bottom: val_rect.bottom,
+                },
+                &val_brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
 
+        let unit_brush = self.brushes.get(rt, pal.text_muted)?;
         let wide_unit: Vec<u16> = spec.unit.encode_utf16().collect();
-        let unit_rect = D2D_RECT_F {
-            left: sp.x + sp.w - SLIDER_UNIT_W + 4.0,
-            top: sp.y + 2.0,
-            right: sp.x + sp.w,
-            bottom: sp.y + 21.0,
-        };
-        rt.DrawText(&wide_unit, &self.text_format_small, &unit_rect, &unit_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(
+            &wide_unit,
+            &self.text_format_small,
+            &make_rect(sp.x + sp.w - SLIDER_UNIT_W + 4.0, sp.y + 3.0, SLIDER_UNIT_W - 4.0, 18.0),
+            &unit_brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
 
-        // Slider track (rounded pill bar without circular thumb dot)
-        let track_y = sp.y + 25.0;
-        let track_h = 6.0;
-        let track_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.16, g: 0.18, b: 0.24, a: 1.0 }, None)?;
-        let track_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: sp.x, top: track_y, right: sp.x + sp.w, bottom: track_y + track_h },
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        rt.FillRoundedRectangle(&track_rect, &track_bg);
-
-        let fill_w = (sp.w * frac).max(6.0).min(sp.w);
-        let fill_bg = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.27, g: 0.48, b: 0.88, a: 1.0 }, None)?;
-        let fill_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: sp.x, top: track_y, right: sp.x + fill_w, bottom: track_y + track_h },
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        rt.FillRoundedRectangle(&fill_rect, &fill_bg);
-
-        Ok(())
+        // Futuristic snipped horizontal slider bar (no circular thumb dot)
+        let is_track_hov = self.hover_target == Some(HoverTarget::SliderTrack(sp.id))
+            || self.is_dragging_slider == Some(sp.id);
+        ui_theme::draw_snipped_slider(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            make_rect(sp.x, sp.y + 26.0, sp.w, SLIDER_TRACK_H),
+            frac,
+            pal.bg_track,
+            Some(if is_track_hov { pal.border_hover } else { pal.border_subtle }),
+            if is_track_hov { pal.accent_text } else { pal.accent },
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_toggle(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
         label: &str,
         enabled: bool,
         x: f32,
         y: f32,
         w: f32,
     ) -> Result<()> {
-        let text_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.85, g: 0.875, b: 0.925, a: 1.0 }, None)?;
+        let label_brush = self.brushes.get(rt, pal.text_secondary)?;
         let wide_label: Vec<u16> = label.encode_utf16().collect();
-        let label_rect = D2D_RECT_F { left: x, top: y + 2.0, right: x + w - 54.0, bottom: y + 24.0 };
-        rt.DrawText(&wide_label, &self.text_format_body, &label_rect, &text_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(
+            &wide_label,
+            &self.text_format_body,
+            &make_rect(x, y + 2.0, w - 56.0, 22.0),
+            &label_brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
 
-        let switch_w = 44.0;
-        let switch_h = 22.0;
-        let switch_x = x + w - switch_w;
-        let switch_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: switch_x, top: y + 1.0, right: switch_x + switch_w, bottom: y + 1.0 + switch_h },
-            radiusX: 11.0,
-            radiusY: 11.0,
-        };
-
-        let (switch_bg, knob_x) = if enabled {
-            (
-                rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.24, g: 0.68, b: 0.42, a: 1.0 }, None)?,
-                switch_x + switch_w - 11.0,
-            )
-        } else {
-            (
-                rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.20, g: 0.22, b: 0.28, a: 1.0 }, None)?,
-                switch_x + 11.0,
-            )
-        };
-        rt.FillRoundedRectangle(&switch_rect, &switch_bg);
-
-        let knob_ellipse = D2D1_ELLIPSE {
-            point: D2D_POINT_2F { x: knob_x, y: y + 12.0 },
-            radiusX: 8.0,
-            radiusY: 8.0,
-        };
-        let knob_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.96, g: 0.97, b: 1.0, a: 1.0 }, None)?;
-        rt.FillEllipse(&knob_ellipse, &knob_brush);
-
-        Ok(())
+        // Hardware-style snipped toggle switch
+        let sw_rect = make_rect(x + w - 44.0, y + 1.0, 44.0, 22.0);
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            sw_rect,
+            5.0,
+            Some(if enabled { pal.bg_active_tint } else { pal.bg_input }),
+            Some((if enabled { pal.accent_border } else { pal.border_control }, 1.0)),
+        )?;
+        let thumb_x = if enabled { sw_rect.right - 22.0 } else { sw_rect.left + 4.0 };
+        let thumb_rect = make_rect(thumb_x, sw_rect.top + 4.0, 18.0, 14.0);
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            thumb_rect,
+            3.5,
+            Some(if enabled { pal.accent } else { pal.text_muted }),
+            None,
+        )
     }
 
     unsafe fn render_pill(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
         rect: D2D_RECT_F,
         label: &str,
         selected: bool,
+        hovered: bool,
     ) -> Result<()> {
-        let rounded = D2D1_ROUNDED_RECT { rect, radiusX: 6.0, radiusY: 6.0 };
-        let (bg_c, brd_c, txt_c) = if selected {
+        let (bg, brd, txt) = if selected {
             (
-                D2D1_COLOR_F { r: 0.20, g: 0.36, b: 0.72, a: 1.0 },
-                D2D1_COLOR_F { r: 0.40, g: 0.64, b: 0.96, a: 1.0 },
-                D2D1_COLOR_F { r: 0.98, g: 0.99, b: 1.0, a: 1.0 },
+                if hovered { pal.bg_active_hover } else { pal.bg_active_tint },
+                pal.accent_border,
+                pal.text_primary,
             )
         } else {
             (
-                D2D1_COLOR_F { r: 0.13, g: 0.15, b: 0.20, a: 1.0 },
-                D2D1_COLOR_F { r: 0.21, g: 0.24, b: 0.32, a: 1.0 },
-                D2D1_COLOR_F { r: 0.74, g: 0.78, b: 0.86, a: 1.0 },
+                if hovered { pal.bg_control_hover } else { pal.bg_control },
+                if hovered { pal.border_hover } else { pal.border_subtle },
+                if hovered { pal.text_primary } else { pal.text_secondary },
             )
         };
-        let b = rt.CreateSolidColorBrush(&bg_c, None)?;
-        let brd = rt.CreateSolidColorBrush(&brd_c, None)?;
-        let txt = rt.CreateSolidColorBrush(&txt_c, None)?;
-        rt.FillRoundedRectangle(&rounded, &b);
-        rt.DrawRoundedRectangle(&rounded, &brd, if selected { 1.3 } else { 1.0 }, None);
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            rect,
+            PILL_CUT,
+            Some(bg),
+            Some((brd, 1.0)),
+        )?;
+        if selected {
+            ui_theme::draw_chamfer_ticks(rt, &mut self.brushes, rect, PILL_CUT, pal.accent, 1.2)?;
+        }
+        let b = self.brushes.get(rt, txt)?;
         let wide: Vec<u16> = label.encode_utf16().collect();
-        rt.DrawText(&wide, &self.text_format_tab, &rect, &txt, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        rt.DrawText(
+            &wide,
+            &self.text_format_center,
+            &rect,
+            &b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn render_color_swatches(
-        &self,
-        rt: &ID2D1HwndRenderTarget,
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
         presets: &[[f32; 3]],
         active_rgb: [f32; 3],
         locked: bool,
@@ -1230,767 +1594,734 @@ impl SettingsWindow {
         size: f32,
         gap: f32,
     ) -> Result<()> {
-        let alpha = if locked { 0.28 } else { 1.0 };
+        let alpha = if locked { 0.25 } else { 1.0 };
         for (idx, c) in presets.iter().enumerate() {
-            let sx = start_x + idx as f32 * (size + gap);
-            let s_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: sx, top: y, right: sx + size, bottom: y + size },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let s_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: alpha }, None)?;
-            rt.FillRoundedRectangle(&s_rect, &s_brush);
-
-            if !locked {
-                let is_sel = (c[0] - active_rgb[0]).abs() < 0.035
-                    && (c[1] - active_rgb[1]).abs() < 0.035
-                    && (c[2] - active_rgb[2]).abs() < 0.035;
-                if is_sel {
-                    let border_sel = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None)?;
-                    rt.DrawRoundedRectangle(&s_rect, &border_sel, 2.2, None);
-                } else {
-                    let border = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }, None)?;
-                    rt.DrawRoundedRectangle(&s_rect, &border, 1.0, None);
-                }
+            let rect = make_rect(start_x + idx as f32 * (size + gap), y, size, size);
+            let is_sel = !locked
+                && (c[0] - active_rgb[0]).abs() < 0.035
+                && (c[1] - active_rgb[1]).abs() < 0.035
+                && (c[2] - active_rgb[2]).abs() < 0.035;
+            let border = if locked {
+                (pal.border_subtle, 1.0)
+            } else if is_sel {
+                (pal.text_primary, 1.8)
             } else {
-                let border = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.3, g: 0.3, b: 0.35, a: 0.2 }, None)?;
-                rt.DrawRoundedRectangle(&s_rect, &border, 1.0, None);
-            }
+                (ui_theme::rgba(0.0, 0.0, 0.0, 0.35), 1.0)
+            };
+            ui_theme::draw_snipped_box(
+                rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                rect,
+                SWATCH_CUT,
+                Some(ui_theme::rgba(c[0], c[1], c[2], alpha)),
+                Some(border),
+            )?;
         }
         Ok(())
     }
 
-    unsafe fn render_highlighter_tab(&self, rt: &ID2D1HwndRenderTarget, cfg: &AppConfig) -> Result<()> {
-        let cx = 24.0;
-        let card_w = 732.0;
-        let ix = 44.0;
-        let cw = 692.0;
-
-        // Card 1: Highlighter Controls (108..318)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 108.0, right: cx + card_w, bottom: 318.0 })?;
-        self.render_toggle(rt, "Enable Mouse Cursor Highlighter", cfg.highlighter.enabled, ix, 124.0, cw)?;
+    unsafe fn render_highlighter_tab(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, pal: &ui_theme::ThemePalette) -> Result<()> {
+        self.render_card(rt, pal, make_rect(CARD_X, 112.0, CARD_W, 208.0))?;
+        self.render_toggle(rt, pal, "Enable mouse cursor highlighter", cfg.highlighter.enabled, IX, 128.0, CW)?;
         for sp in Self::tab_sliders(SettingsTab::Highlighter) {
-            self.render_slider_by_placement(rt, cfg, sp)?;
+            self.render_slider_by_placement(rt, pal, cfg, sp)?;
         }
 
-        // Card 2: Color & Sync (330..486)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 330.0, right: cx + card_w, bottom: 486.0 })?;
-        let c_name = crate::color_names::get_color_display_name(cfg.highlighter.color);
-        let hex = crate::color_names::get_hex_string(cfg.highlighter.color);
-        self.render_section_title(rt, &format!("Highlighter Color — {} ({})", c_name, hex), ix, 344.0, cw)?;
+        self.render_card(rt, pal, make_rect(CARD_X, 332.0, CARD_W, 152.0))?;
+        let title = format!(
+            "Highlighter color — {} ({})",
+            get_color_name(cfg.highlighter.color),
+            get_hex_string(cfg.highlighter.color)
+        );
+        self.render_section_title(rt, pal, &title, IX, 348.0, CW)?;
 
-        let hint_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.52, g: 0.56, b: 0.65, a: 1.0 }, None)?;
-        let hint: Vec<u16> = "Left-click a swatch to select  •  Right-click or click Custom to open color picker".encode_utf16().collect();
-        rt.DrawText(&hint, &self.text_format_small, &D2D_RECT_F { left: ix, top: 364.0, right: ix + cw, bottom: 380.0 }, &hint_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let hint_b = self.brushes.get(rt, pal.text_muted)?;
+        let hint: Vec<u16> = "Left-click to select  •  Right-click a swatch to customize".encode_utf16().collect();
+        rt.DrawText(&hint, &self.text_format_small, &make_rect(IX, 368.0, CW, 16.0), &hint_b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-        self.render_color_swatches(rt, &cfg.annotation.color_presets, cfg.highlighter.color, false, ix, 386.0, 34.0, 12.0)?;
+        self.render_color_swatches(rt, pal, &cfg.annotation.color_presets, cfg.highlighter.color, false, IX, 388.0, 32.0, 12.0)?;
         self.render_pill(
             rt,
-            D2D_RECT_F { left: ix + 8.0 * 46.0 + 4.0, top: 387.0, right: ix + 8.0 * 46.0 + 114.0, bottom: 419.0 },
-            "Custom Color...",
+            pal,
+            make_rect(IX + 8.0 * 44.0 + 4.0, 388.0, 112.0, 32.0),
+            "Custom color",
             false,
+            self.hover_target == Some(HoverTarget::Button(1)),
         )?;
-
-        self.render_toggle(rt, "Sync Color Across Modes (Highlighter, Laser & Drawing)", cfg.sync_colors, ix, 438.0, cw)?;
-        Ok(())
+        self.render_toggle(rt, pal, "Sync color across highlighter, laser, and drawing", cfg.sync_colors, IX, 440.0, CW)
     }
 
-    unsafe fn render_laser_tab(&self, rt: &ID2D1HwndRenderTarget, cfg: &AppConfig) -> Result<()> {
-        let cx = 24.0;
-        let card_w = 732.0;
-        let ix = 44.0;
-        let cw = 692.0;
-
-        // Card 1: Beam & Trail (108..248)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 108.0, right: cx + card_w, bottom: 248.0 })?;
-        self.render_section_title(rt, "Beam & Trail Timing", ix, 122.0, cw)?;
+    unsafe fn render_laser_tab(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, pal: &ui_theme::ThemePalette) -> Result<()> {
+        self.render_card(rt, pal, make_rect(CARD_X, 112.0, CARD_W, 144.0))?;
+        self.render_section_title(rt, pal, "Beam and trail timing", IX, 128.0, CW)?;
         for sp in Self::tab_sliders(SettingsTab::Laser) {
-            self.render_slider_by_placement(rt, cfg, sp)?;
+            self.render_slider_by_placement(rt, pal, cfg, sp)?;
         }
 
-        // Card 2: Color & Mode Tip (260..404)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 260.0, right: cx + card_w, bottom: 404.0 })?;
-        let c_name = crate::color_names::get_color_display_name(cfg.laser.color);
-        let hex = crate::color_names::get_hex_string(cfg.laser.color);
-        let hint_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.52, g: 0.56, b: 0.65, a: 1.0 }, None)?;
-
-        if cfg.sync_colors {
-            self.render_section_title(rt, &format!("Laser Color — {} ({}) [Synced]", c_name, hex), ix, 274.0, cw)?;
-            let lock_txt: Vec<u16> = "Color is synced with Highlighter (disable 'Sync Color' in Highlighter tab to customize separately)".encode_utf16().collect();
-            rt.DrawText(&lock_txt, &self.text_format_small, &D2D_RECT_F { left: ix, top: 294.0, right: ix + cw, bottom: 310.0 }, &hint_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        self.render_card(rt, pal, make_rect(CARD_X, 268.0, CARD_W, 136.0))?;
+        let name = get_color_name(cfg.laser.color);
+        let hex = get_hex_string(cfg.laser.color);
+        let (title, hint_str) = if cfg.sync_colors {
+            (
+                format!("Laser color — {} ({}) [synced]", name, hex),
+                "Synced with Highlighter. Disable sync in Highlighter tab to customize separately",
+            )
         } else {
-            self.render_section_title(rt, &format!("Laser Color — {} ({})", c_name, hex), ix, 274.0, cw)?;
-            let hint: Vec<u16> = "Left-click a swatch to select  •  Right-click or click Custom to open color picker".encode_utf16().collect();
-            rt.DrawText(&hint, &self.text_format_small, &D2D_RECT_F { left: ix, top: 294.0, right: ix + cw, bottom: 310.0 }, &hint_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        }
+            (
+                format!("Laser color — {} ({})", name, hex),
+                "Left-click to select  •  Right-click a swatch to customize",
+            )
+        };
+        self.render_section_title(rt, pal, &title, IX, 284.0, CW)?;
+        let hint_b = self.brushes.get(rt, pal.text_muted)?;
+        let hint_w: Vec<u16> = hint_str.encode_utf16().collect();
+        rt.DrawText(&hint_w, &self.text_format_small, &make_rect(IX, 304.0, CW, 16.0), &hint_b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-        self.render_color_swatches(rt, &cfg.annotation.color_presets, cfg.laser.color, cfg.sync_colors, ix, 316.0, 34.0, 12.0)?;
+        self.render_color_swatches(rt, pal, &cfg.annotation.color_presets, cfg.laser.color, cfg.sync_colors, IX, 320.0, 32.0, 12.0)?;
         if !cfg.sync_colors {
             self.render_pill(
                 rt,
-                D2D_RECT_F { left: ix + 8.0 * 46.0 + 4.0, top: 317.0, right: ix + 8.0 * 46.0 + 114.0, bottom: 349.0 },
-                "Custom Color...",
+                pal,
+                make_rect(IX + 8.0 * 44.0 + 4.0, 320.0, 112.0, 32.0),
+                "Custom color",
                 false,
+                self.hover_target == Some(HoverTarget::Button(2)),
             )?;
         }
 
-        let tip_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.64, g: 0.69, b: 0.78, a: 1.0 }, None)?;
-        let tip: Vec<u16> = "Tip: Left-click the tray icon to cycle Highlighter → Laser → Drawing mode.".encode_utf16().collect();
-        rt.DrawText(&tip, &self.text_format_body, &D2D_RECT_F { left: ix, top: 366.0, right: ix + cw, bottom: 388.0 }, &tip_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let tip_b = self.brushes.get(rt, pal.text_secondary)?;
+        let tip: Vec<u16> = "Left-click the tray icon to cycle Highlighter, Laser, and Drawing mode".encode_utf16().collect();
+        rt.DrawText(&tip, &self.text_format_small, &make_rect(IX, 368.0, CW, 18.0), &tip_b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         Ok(())
     }
 
-    unsafe fn render_annotation_tab(&self, rt: &ID2D1HwndRenderTarget, cfg: &AppConfig) -> Result<()> {
-        let cx = 24.0;
-        let card_w = 732.0;
-        let ix = 44.0;
-        let cw = 692.0;
-        let col_w = 334.0;
-        let col2_x = ix + col_w + 24.0;
-
-        // Card 1: Panel & Brush Settings (108..336)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 108.0, right: cx + card_w, bottom: 336.0 })?;
-        self.render_toggle(rt, "Show Floating Control Panel", cfg.annotation.show_toolbar, ix, 120.0, col_w)?;
-        self.render_toggle(rt, "Sync Size / Opacity / Softness", cfg.annotation.sync_tool_settings, col2_x, 120.0, col_w)?;
+    unsafe fn render_annotation_tab(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, pal: &ui_theme::ThemePalette) -> Result<()> {
+        // Card 1: Panel & brush controls
+        self.render_card(rt, pal, make_rect(CARD_X, 112.0, CARD_W, 228.0))?;
+        self.render_toggle(rt, pal, "Show floating panel", cfg.annotation.show_toolbar, IX, 124.0, COL_W)?;
+        self.render_toggle(rt, pal, "Sync size, opacity, softness", cfg.annotation.sync_tool_settings, COL2_X, 124.0, COL_W)?;
 
         for sp in Self::tab_sliders(SettingsTab::Annotation) {
             if sp.id != 25 {
-                self.render_slider_by_placement(rt, cfg, sp)?;
+                self.render_slider_by_placement(rt, pal, cfg, sp)?;
             }
         }
+        let note_b = self.brushes.get(rt, pal.text_muted)?;
+        let dash_note: Vec<u16> = "0.0 px draws round dots  •  above 0.2 px draws dashes".encode_utf16().collect();
+        rt.DrawText(&dash_note, &self.text_format_small, &make_rect(COL2_X, 304.0, COL_W, 18.0), &note_b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
 
-        let note_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.52, g: 0.56, b: 0.65, a: 1.0 }, None)?;
-        let dash_note: Vec<u16> = "0.0 px draws round dots  •  > 0.2 px draws dashes".encode_utf16().collect();
-        rt.DrawText(
-            &dash_note,
-            &self.text_format_small,
-            &D2D_RECT_F { left: col2_x, top: 298.0, right: col2_x + col_w, bottom: 318.0 },
-            &note_brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-
-        // Card 2: Text & Drawing Color (346..492)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 346.0, right: cx + card_w, bottom: 492.0 })?;
-        self.render_section_title(rt, "Text Tool & Active Drawing Color", ix, 356.0, cw)?;
-
-        let font_families = ["Segoe UI", "Arial", "Consolas", "Segoe Script", "Times New Roman"];
-        let pill_w = 130.0;
-        let pill_gap = 10.0;
-        for (f_idx, &fam) in font_families.iter().enumerate() {
-            let px = ix + f_idx as f32 * (pill_w + pill_gap);
+        // Card 2: Text & drawing color
+        self.render_card(rt, pal, make_rect(CARD_X, 352.0, CARD_W, 140.0))?;
+        self.render_section_title(rt, pal, "Text tool and drawing color", IX, 360.0, CW)?;
+        for (f_idx, &fam) in FONT_FAMILIES.iter().enumerate() {
             self.render_pill(
                 rt,
-                D2D_RECT_F { left: px, top: 380.0, right: px + pill_w, bottom: 406.0 },
+                pal,
+                make_rect(IX + f_idx as f32 * 140.0, 380.0, 132.0, 28.0),
                 fam,
                 cfg.annotation.font_family == fam,
+                self.hover_target == Some(HoverTarget::Button(10 + f_idx)),
             )?;
         }
+        self.render_slider_by_placement(rt, pal, cfg, SliderPlacement { id: 25, x: IX, y: 424.0, w: COL_W })?;
 
-        // Left half: Font size slider (id 25)
-        self.render_slider_by_placement(rt, cfg, SliderPlacement { id: 25, x: ix, y: 422.0, w: col_w })?;
-
-        // Right half: Drawing color swatches
-        let label_brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.85, g: 0.875, b: 0.925, a: 1.0 }, None)?;
-        let c_name = crate::color_names::get_color_display_name(cfg.annotation.current_color);
-        let hex = crate::color_names::get_hex_string(cfg.annotation.current_color);
+        let label_b = self.brushes.get(rt, pal.text_secondary)?;
         let c_label = if cfg.sync_colors {
-            format!("Color: {} ({}) [Synced]", c_name, hex)
+            format!("Color: {} ({}) [synced]", get_color_name(cfg.annotation.current_color), get_hex_string(cfg.annotation.current_color))
         } else {
-            format!("Color: {} ({})", c_name, hex)
+            format!("Color: {} ({})", get_color_name(cfg.annotation.current_color), get_hex_string(cfg.annotation.current_color))
         };
         let c_wide: Vec<u16> = c_label.encode_utf16().collect();
-        rt.DrawText(
-            &c_wide,
-            &self.text_format_body,
-            &D2D_RECT_F { left: col2_x, top: 418.0, right: col2_x + col_w, bottom: 438.0 },
-            &label_brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-        self.render_color_swatches(rt, &cfg.annotation.color_presets, cfg.annotation.current_color, cfg.sync_colors, col2_x, 443.0, 26.0, 7.0)?;
+        rt.DrawText(&c_wide, &self.text_format_body, &make_rect(COL2_X, 420.0, COL_W, 20.0), &label_b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        self.render_color_swatches(rt, pal, &cfg.annotation.color_presets, cfg.annotation.current_color, cfg.sync_colors, COL2_X, 444.0, 26.0, 7.0)?;
         if !cfg.sync_colors {
             self.render_pill(
                 rt,
-                D2D_RECT_F { left: col2_x + 266.0, top: 443.0, right: col2_x + col_w, bottom: 469.0 },
-                "Custom...",
+                pal,
+                make_rect(COL2_X + 264.0, 444.0, 72.0, 26.0),
+                "Custom",
+                false,
                 false,
             )?;
         }
 
-        // Card 3: Emoji Stamps (502..642)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 502.0, right: cx + card_w, bottom: 642.0 })?;
-        self.render_section_title(rt, "Emoji Stamps (Max 9) • Left-click: select • Right-click: remove", ix, 514.0, cw)?;
+        // Card 3: Emoji stamps
+        self.render_card(rt, pal, make_rect(CARD_X, 504.0, CARD_W, 132.0))?;
+        self.render_section_title(rt, pal, "Emoji stamps", IX, 516.0, 140.0)?;
+        let emoji_hint: Vec<u16> = "Click to select  •  Right-click to remove  •  Win+. for picker".encode_utf16().collect();
+        rt.DrawText(
+            &emoji_hint,
+            &self.text_format_small,
+            &make_rect(IX + 112.0, 518.0, CW - 112.0, 18.0),
+            &note_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
 
-        let e_size = 32.0;
-        let e_gap = 7.0;
+        let style_mode = EmojiStyleMode::from_config(&cfg.annotation.emoji_style, cfg.annotation.emoji_filled);
+        let raw_rgb = if cfg.annotation.invert_color {
+            [pal.text_primary.r, pal.text_primary.g, pal.text_primary.b]
+        } else {
+            cfg.annotation.current_color
+        };
+        let ink_lum = 0.299 * raw_rgb[0] + 0.587 * raw_rgb[1] + 0.114 * raw_rgb[2];
+        let needs_light_plate = style_mode != EmojiStyleMode::Color && ink_lum < 0.18;
+        let tint_col = ui_theme::rgba(raw_rgb[0], raw_rgb[1], raw_rgb[2], 1.0);
+
         for (idx, emoji_char) in cfg.annotation.custom_emojis.iter().enumerate().take(9) {
-            let ex = ix + idx as f32 * (e_size + e_gap);
-            let ey = 538.0;
-            let e_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: ex, top: ey, right: ex + e_size, bottom: ey + e_size },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
+            let e_rect = make_rect(
+                IX + idx as f32 * (EMOJI_SLOT_SIZE + EMOJI_SLOT_GAP),
+                EMOJI_ROW_Y,
+                EMOJI_SLOT_SIZE,
+                EMOJI_SLOT_SIZE,
+            );
             let is_sel = cfg.annotation.selected_emoji == *emoji_char;
-            let bg_color = if is_sel {
-                D2D1_COLOR_F { r: 0.20, g: 0.36, b: 0.72, a: 1.0 }
+            let tile_bg = if needs_light_plate {
+                ui_theme::rgba(0.76, 0.80, 0.85, 1.0)
+            } else if is_sel {
+                pal.bg_active_tint
             } else {
-                D2D1_COLOR_F { r: 0.14, g: 0.16, b: 0.21, a: 1.0 }
+                pal.bg_control
             };
-            let e_bg = rt.CreateSolidColorBrush(&bg_color, None)?;
-            rt.FillRoundedRectangle(&e_rect, &e_bg);
-            if is_sel {
-                let e_brd = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.42, g: 0.66, b: 0.98, a: 1.0 }, None)?;
-                rt.DrawRoundedRectangle(&e_rect, &e_brd, 1.8, None);
-            }
-            let e_txt = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)?;
+            ui_theme::draw_snipped_box(
+                rt,
+                &self.d2d_factory,
+                &mut self.brushes,
+                e_rect,
+                SWATCH_CUT,
+                Some(tile_bg),
+                Some((if is_sel { pal.accent_border } else { pal.border_subtle }, if is_sel { 1.6 } else { 1.0 })),
+            )?;
             let wide_e: Vec<u16> = emoji_char.encode_utf16().collect();
-            let e_box = D2D_RECT_F { left: ex + 4.0, top: ey + 4.0, right: ex + e_size, bottom: ey + e_size };
-            rt.DrawText(&wide_e, &self.text_format_emoji, &e_box, &e_txt, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
+            self.draw_styled_emoji(
+                rt,
+                pal,
+                &wide_e,
+                &self.text_format_emoji.clone(),
+                e_rect,
+                style_mode,
+                tint_col,
+                tile_bg,
+                1.1,
+            )?;
         }
 
-        // Add Emoji Button & Counter next to hwnd_edit_emoji (x=406..522, y=540..568)
         let can_add = cfg.annotation.custom_emojis.len() < 9;
-        let btn_x = 530.0;
-        let btn_y = 540.0;
-        let btn_w = 96.0;
-        let btn_h = 28.0;
-        let add_rect = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: btn_x, top: btn_y, right: btn_x + btn_w, bottom: btn_y + btn_h },
-            radiusX: 6.0,
-            radiusY: 6.0,
-        };
-        let (add_bg, add_fg) = if can_add {
-            (D2D1_COLOR_F { r: 0.22, g: 0.45, b: 0.86, a: 1.0 }, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
-        } else {
-            (D2D1_COLOR_F { r: 0.15, g: 0.17, b: 0.22, a: 1.0 }, D2D1_COLOR_F { r: 0.46, g: 0.50, b: 0.58, a: 1.0 })
-        };
-        let add_b = rt.CreateSolidColorBrush(&add_bg, None)?;
-        let add_t = rt.CreateSolidColorBrush(&add_fg, None)?;
-        rt.FillRoundedRectangle(&add_rect, &add_b);
-        let add_lbl: Vec<u16> = "+ Add Emoji".encode_utf16().collect();
-        rt.DrawText(&add_lbl, &self.text_format_tab, &add_rect.rect, &add_t, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        let add_hov = self.hover_target == Some(HoverTarget::Button(20));
+        let add_rect = make_rect(ADD_EMOJI_X, EMOJI_ROW_Y + 2.0, ADD_EMOJI_W, 28.0);
+        ui_theme::draw_snipped_box(
+            rt,
+            &self.d2d_factory,
+            &mut self.brushes,
+            add_rect,
+            PILL_CUT,
+            Some(if can_add {
+                if add_hov { pal.accent_text } else { pal.accent }
+            } else {
+                pal.bg_disabled
+            }),
+            Some((if can_add { pal.accent } else { pal.border_subtle }, 1.0)),
+        )?;
+        let add_b = self.brushes.get(rt, if can_add { pal.text_on_accent } else { pal.text_muted })?;
+        let add_lbl: Vec<u16> = "Add emoji".encode_utf16().collect();
+        rt.DrawText(
+            &add_lbl,
+            &self.text_format_center,
+            &add_rect,
+            &add_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
 
-        let count_str = format!("{}/9  (Win+.)", cfg.annotation.custom_emojis.len());
+        let count_str = format!("{}/9 slots", cfg.annotation.custom_emojis.len());
         let count_w: Vec<u16> = count_str.encode_utf16().collect();
         rt.DrawText(
             &count_w,
             &self.text_format_small,
-            &D2D_RECT_F { left: btn_x + btn_w + 10.0, top: btn_y + 6.0, right: ix + cw, bottom: btn_y + btn_h },
-            &note_brush,
+            &make_rect(ADD_EMOJI_X + ADD_EMOJI_W + 12.0, EMOJI_ROW_Y + 8.0, 104.0, 20.0),
+            &note_b,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
 
-        // Style & Silhouette Row (y = 590..618)
-        let opt_y = 590.0;
-        let opt_h = 28.0;
-        let style_w: Vec<u16> = "Style:".encode_utf16().collect();
-        rt.DrawText(&style_w, &self.text_format_body, &D2D_RECT_F { left: ix, top: opt_y + 4.0, right: ix + 48.0, bottom: opt_y + opt_h }, &label_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        self.render_pill(rt, D2D_RECT_F { left: ix + 48.0, top: opt_y, right: ix + 180.0, bottom: opt_y + opt_h }, "Flat (Single)", cfg.annotation.emoji_style == "flat")?;
-        self.render_pill(rt, D2D_RECT_F { left: ix + 188.0, top: opt_y, right: ix + 286.0, bottom: opt_y + opt_h }, "Multicolor", cfg.annotation.emoji_style == "color")?;
-
-        let sil_x = ix + 318.0;
-        let sil_w: Vec<u16> = "Silhouette:".encode_utf16().collect();
-        rt.DrawText(&sil_w, &self.text_format_body, &D2D_RECT_F { left: sil_x, top: opt_y + 4.0, right: sil_x + 76.0, bottom: opt_y + opt_h }, &label_brush, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
-        self.render_pill(rt, D2D_RECT_F { left: sil_x + 76.0, top: opt_y, right: sil_x + 150.0, bottom: opt_y + opt_h }, "Filled", cfg.annotation.emoji_filled)?;
-        self.render_pill(rt, D2D_RECT_F { left: sil_x + 158.0, top: opt_y, right: sil_x + 278.0, bottom: opt_y + opt_h }, "Hollow Outline", !cfg.annotation.emoji_filled)?;
-
+        // Row 2: 3 style buttons (Color, Flat, Outlined) + concise mode note
+        let style_w: Vec<u16> = "Stamp style".encode_utf16().collect();
+        rt.DrawText(
+            &style_w,
+            &self.text_format_body,
+            &make_rect(IX, EMOJI_STYLE_Y + 6.0, 76.0, 20.0),
+            &label_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+        for (idx, &(mode, label, bx, bw)) in EMOJI_STYLE_BTNS.iter().enumerate() {
+            self.render_pill(
+                rt,
+                pal,
+                make_rect(bx, EMOJI_STYLE_Y, bw, EMOJI_STYLE_H),
+                label,
+                style_mode == mode,
+                self.hover_target == Some(HoverTarget::Button(21 + idx)),
+            )?;
+        }
+        let desc_w: Vec<u16> = style_mode.description(cfg.annotation.invert_color).encode_utf16().collect();
+        rt.DrawText(
+            &desc_w,
+            &self.text_format_small,
+            &make_rect(416.0, EMOJI_STYLE_Y + 7.0, 320.0, 18.0),
+            &note_b,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
         Ok(())
     }
 
-    unsafe fn render_osd_tab(&self, rt: &ID2D1HwndRenderTarget, cfg: &AppConfig) -> Result<()> {
-        let cx = 24.0;
-        let card_w = 732.0;
-        let ix = 44.0;
-        let cw = 692.0;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_styled_emoji(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        pal: &ui_theme::ThemePalette,
+        wide_text: &[u16],
+        text_format: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        mode: EmojiStyleMode,
+        tint_col: D2D1_COLOR_F,
+        bg_col: D2D1_COLOR_F,
+        outline_px: f32,
+    ) -> Result<()> {
+        match mode {
+            EmojiStyleMode::Color => {
+                let brush = self.brushes.get(rt, pal.text_primary)?;
+                rt.DrawText(
+                    wide_text,
+                    text_format,
+                    &rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            EmojiStyleMode::Flat => {
+                let brush = self.brushes.get(rt, tint_col)?;
+                rt.DrawText(
+                    wide_text,
+                    text_format,
+                    &rect,
+                    &brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            EmojiStyleMode::Outlined => {
+                let brush = self.brushes.get(rt, tint_col)?;
+                let d = outline_px;
+                let diag = d * std::f32::consts::FRAC_1_SQRT_2;
+                let offsets = [
+                    (-d, 0.0), (d, 0.0), (0.0, -d), (0.0, d),
+                    (-diag, -diag), (diag, diag), (-diag, diag), (diag, -diag),
+                ];
+                for (dx, dy) in offsets {
+                    let off_rect = D2D_RECT_F {
+                        left: rect.left + dx,
+                        top: rect.top + dy,
+                        right: rect.right + dx,
+                        bottom: rect.bottom + dy,
+                    };
+                    rt.DrawText(
+                        wide_text,
+                        text_format,
+                        &off_rect,
+                        &brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                let carve = self.brushes.get(rt, bg_col)?;
+                rt.DrawText(
+                    wide_text,
+                    text_format,
+                    &rect,
+                    &carve,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        Ok(())
+    }
 
-        // Card 1: Visibility, Timing & Typography (108..262)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 108.0, right: cx + card_w, bottom: 262.0 })?;
-        self.render_toggle(rt, "Enable Keystroke OSD Overlay", cfg.osd.enabled, ix, 120.0, cw)?;
+    unsafe fn render_osd_tab(&mut self, rt: &ID2D1RenderTarget, cfg: &AppConfig, pal: &ui_theme::ThemePalette) -> Result<()> {
+        // Card 1: Visibility, timing & typography
+        self.render_card(rt, pal, make_rect(CARD_X, 112.0, CARD_W, 152.0))?;
+        self.render_toggle(rt, pal, "Enable keystroke OSD overlay", cfg.osd.enabled, IX, 124.0, CW)?;
         for sp in Self::tab_sliders(SettingsTab::Osd) {
             if sp.id != 35 && sp.id != 36 {
-                self.render_slider_by_placement(rt, cfg, sp)?;
+                self.render_slider_by_placement(rt, pal, cfg, sp)?;
             }
         }
 
-        // Card 2: Background Color & Opacity (274..404)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 274.0, right: cx + card_w, bottom: 404.0 })?;
-        self.render_slider_by_placement(rt, cfg, SliderPlacement { id: 35, x: ix, y: 286.0, w: cw })?;
-
+        // Card 2: Background color & opacity
+        self.render_card(rt, pal, make_rect(CARD_X, 276.0, CARD_W, 132.0))?;
+        self.render_slider_by_placement(rt, pal, cfg, SliderPlacement { id: 35, x: IX, y: 292.0, w: CW })?;
         let bg_rgb = [cfg.osd.bg_color[0], cfg.osd.bg_color[1], cfg.osd.bg_color[2]];
-        let bg_name = crate::color_names::get_color_display_name(bg_rgb);
-        let bg_hex = crate::color_names::get_hex_string(bg_rgb);
-        self.render_section_title(rt, &format!("Background Color — {} ({})", bg_name, bg_hex), ix, 330.0, cw)?;
+        let bg_title = format!("Background color — {} ({})", get_color_name(bg_rgb), get_hex_string(bg_rgb));
+        self.render_section_title(rt, pal, &bg_title, IX, 336.0, CW)?;
 
-        // Slot 0 = Default Dark Slate (#14141A), Slots 1..=8 = color_presets, + Custom picker button
-        let sw_y = 356.0;
-        let sw_size = 32.0;
-        let sw_gap = 10.0;
-        let dark_default = [0.08f32, 0.08, 0.10];
         let mut all_swatches = Vec::with_capacity(1 + cfg.annotation.color_presets.len());
-        all_swatches.push(dark_default);
+        all_swatches.push(OSD_DEFAULT_BG_RGB);
         all_swatches.extend_from_slice(&cfg.annotation.color_presets);
-        self.render_color_swatches(rt, &all_swatches, bg_rgb, false, ix, sw_y, sw_size, sw_gap)?;
-
-        let custom_x = ix + all_swatches.len() as f32 * (sw_size + sw_gap) + 6.0;
+        self.render_color_swatches(rt, pal, &all_swatches, bg_rgb, false, IX, 360.0, 32.0, 8.0)?;
         self.render_pill(
             rt,
-            D2D_RECT_F { left: custom_x, top: sw_y, right: custom_x + 124.0, bottom: sw_y + sw_size },
-            "Custom Color...",
+            pal,
+            make_rect(IX + all_swatches.len() as f32 * 40.0 + 8.0, 360.0, 116.0, 32.0),
+            "Custom color",
             false,
+            self.hover_target == Some(HoverTarget::Button(30)),
         )?;
 
-        // Card 3: Position, Edge Offset & Monitor (414..616)
-        self.render_card(rt, D2D_RECT_F { left: cx, top: 414.0, right: cx + card_w, bottom: 616.0 })?;
-        self.render_section_title(rt, "Screen Position", ix, 428.0, 294.0)?;
-
-        let pos_grid_x = ix;
-        let pos_grid_y = 454.0;
-        let pos_cell_w = 94.0;
-        let pos_cell_h = 36.0;
-        let pos_gap = 6.0;
+        // Card 3: Position, edge offset & target monitor
+        self.render_card(rt, pal, make_rect(CARD_X, 420.0, CARD_W, 212.0))?;
+        self.render_section_title(rt, pal, "Screen position", IX, 432.0, 292.0)?;
         for (idx, (key, label)) in OSD_POSITIONS.iter().enumerate() {
             let col = (idx % 3) as f32;
             let row = (idx / 3) as f32;
-            let px = pos_grid_x + col * (pos_cell_w + pos_gap);
-            let py = pos_grid_y + row * (pos_cell_h + pos_gap);
             self.render_pill(
                 rt,
-                D2D_RECT_F { left: px, top: py, right: px + pos_cell_w, bottom: py + pos_cell_h },
+                pal,
+                make_rect(IX + col * 100.0, 460.0 + row * 40.0, 92.0, 32.0),
                 label,
                 cfg.osd.position == *key,
+                self.hover_target == Some(HoverTarget::Button(40 + idx)),
             )?;
         }
 
-        // Right column of Card 3: Edge Offset slider + Target Monitor pills
-        let right_x = 368.0;
-        let right_w = 368.0;
-        self.render_slider_by_placement(rt, cfg, SliderPlacement { id: 36, x: right_x, y: 428.0, w: right_w })?;
-        self.render_section_title(rt, "Target Monitor", right_x, 476.0, right_w)?;
-
-        let monitor_items = Self::build_monitor_options();
-        let mon_pill_w = 179.0;
-        let mon_pill_h = 32.0;
-        let mon_col_gap = 10.0;
-        let mon_row_gap = 8.0;
-        let mon_start_y = 502.0;
-        for (idx, (key, label)) in monitor_items.iter().enumerate().take(6) {
+        self.render_slider_by_placement(rt, pal, cfg, SliderPlacement { id: 36, x: 368.0, y: 432.0, w: 368.0 })?;
+        self.render_section_title(rt, pal, "Target monitor", 368.0, 476.0, 368.0)?;
+        let monitors = self.cached_monitors.clone();
+        for (idx, (key, label)) in monitors.iter().enumerate().take(6) {
             let col = (idx % 2) as f32;
             let row = (idx / 2) as f32;
-            let mx = right_x + col * (mon_pill_w + mon_col_gap);
-            let my = mon_start_y + row * (mon_pill_h + mon_row_gap);
             self.render_pill(
                 rt,
-                D2D_RECT_F { left: mx, top: my, right: mx + mon_pill_w, bottom: my + mon_pill_h },
+                pal,
+                make_rect(368.0 + col * 188.0, 504.0 + row * 40.0, 180.0, 32.0),
                 label,
                 cfg.osd.monitor == *key,
+                self.hover_target == Some(HoverTarget::Button(60 + idx)),
             )?;
         }
-
         Ok(())
     }
 
-    fn build_monitor_options() -> Vec<(String, String)> {
-        let mut opts = vec![
-            ("active".to_string(), "Active (Cursor)".to_string()),
-            ("primary".to_string(), "Primary Display".to_string()),
-        ];
-        for m in enumerate_monitors().into_iter().take(4) {
-            let w = m.work_rect.right - m.work_rect.left;
-            let h = m.work_rect.bottom - m.work_rect.top;
-            let tag = if m.is_primary { " *" } else { "" };
-            opts.push((
-                format!("monitor_{}", m.index),
-                format!("Display {}{} ({}×{})", m.index + 1, tag, w, h),
-            ));
-        }
-        opts
-    }
+    // =========================================================================
+    // Input Handling (deferred disk save: writes only on Apply)
+    // =========================================================================
 
     pub fn handle_mouse_down(&mut self, x: f32, y: f32) {
         self.commit_slider_edit();
 
-        // 0. Footer Action Bar: Cancel & Apply
-        let footer_y = self.footer_y();
-        let btn_h = 32.0;
-        let apply_w = 108.0;
-        let cancel_w = 92.0;
-        let apply_x = self.width as f32 - 24.0 - apply_w;
-        let cancel_x = apply_x - 10.0 - cancel_w;
-
-        if y >= footer_y && y <= footer_y + btn_h {
-            if x >= apply_x && x <= apply_x + apply_w {
-                self.apply_changes();
-                return;
-            }
-            if x >= cancel_x && x <= cancel_x + cancel_w {
-                self.cancel_changes();
-                return;
-            }
+        let (_, cancel_rect, apply_rect) = self.footer_rects();
+        if rect_contains(apply_rect, x, y) {
+            self.apply_changes();
+            return;
+        }
+        if rect_contains(cancel_rect, x, y) {
+            self.cancel_changes();
+            return;
         }
 
-        // Reset Defaults Button (616..756, 18..48)
-        if y >= 18.0 && y <= 48.0 && x >= 616.0 && x <= 756.0 {
-            self.cancel_slider_edit();
+        if rect_contains(THEME_BTN_RECT, x, y) {
             if let Ok(mut c) = self.config.lock() {
-                *c = AppConfig::default();
+                let next = ui_theme::UiThemeKind::from_config(&c.ui_theme).toggled();
+                c.ui_theme = next.as_str().to_string();
             }
+            self.sync_edit_brush();
             self.notify_change();
             return;
         }
 
-        // Horizontal Tabs (62..96)
-        if y >= 62.0 && y <= 96.0 && x >= 24.0 && x <= 756.0 {
-            let tabs = [
-                SettingsTab::Highlighter,
-                SettingsTab::Laser,
-                SettingsTab::Annotation,
-                SettingsTab::Osd,
-            ];
-            let tab_w = 177.0;
-            let tab_gap = 8.0;
-            for (i, tab) in tabs.iter().enumerate() {
-                let tx = 24.0 + i as f32 * (tab_w + tab_gap);
-                if x >= tx && x <= tx + tab_w {
-                    self.active_tab = *tab;
-                    self.update_tab_visibility();
-                    self.trigger_repaint();
-                    return;
+        if rect_contains(RESET_RECT, x, y) {
+            self.cancel_slider_edit();
+            if let Ok(mut c) = self.config.lock() {
+                *c = AppConfig::default();
+            }
+            self.sync_edit_brush();
+            self.notify_change();
+            return;
+        }
+
+        for (i, (tab, _)) in ALL_TABS.iter().enumerate() {
+            let r = make_rect(PAD_X + i as f32 * (TAB_W + TAB_GAP), TAB_Y, TAB_W, TAB_H);
+            if rect_contains(r, x, y) {
+                self.active_tab = *tab;
+                if *tab == SettingsTab::Osd {
+                    self.cached_monitors = Self::build_monitor_options();
                 }
+                self.hover_target = None;
+                self.update_tab_visibility();
+                self.trigger_repaint();
+                return;
             }
         }
 
-        // Unified Slider Editable Value Box + Track Drag Hit-Testing
         for sp in Self::tab_sliders(self.active_tab) {
-            let box_x = sp.x + sp.w - SLIDER_UNIT_W - SLIDER_VAL_BOX_W;
-            if x >= box_x && x <= box_x + SLIDER_VAL_BOX_W && y >= sp.y && y <= sp.y + 21.0 {
+            let val_rect = make_rect(
+                sp.x + sp.w - SLIDER_UNIT_W - SLIDER_VAL_BOX_W,
+                sp.y,
+                SLIDER_VAL_BOX_W,
+                22.0,
+            );
+            if rect_contains(val_rect, x, y) {
                 self.begin_slider_edit(sp);
                 return;
             }
-            if x >= sp.x && x <= sp.x + sp.w && y >= sp.y + 20.0 && y <= sp.y + 38.0 {
+            if rect_contains(make_rect(sp.x, sp.y + 20.0, sp.w, 18.0), x, y) {
                 self.is_dragging_slider = Some(sp.id);
                 self.update_slider_from_mouse(sp.id, x, sp.x, sp.w);
                 return;
             }
         }
 
-        let ix = 44.0;
-        let cw = 692.0;
-        let col_w = 334.0;
-        let col2_x = ix + col_w + 24.0;
-
         match self.active_tab {
-            SettingsTab::Highlighter => {
-                // Toggle 1: Enable Highlighter
-                if y >= 120.0 && y <= 148.0 && x >= ix && x <= ix + cw {
-                    if let Ok(mut c) = self.config.lock() {
-                        c.highlighter.enabled = !c.highlighter.enabled;
-                        if c.highlighter.enabled {
-                            c.laser.enabled = false;
-                        }
-                        let _ = c.save();
-                    }
-                    self.notify_change();
-                    return;
-                }
-                // Color Swatches + Custom Color button (y = 386..420)
-                if y >= 386.0 && y <= 420.0 {
-                    let presets = self.config.lock().map(|c| c.annotation.color_presets.clone()).unwrap_or_default();
-                    for (idx, &col) in presets.iter().enumerate() {
-                        let sx = ix + idx as f32 * 46.0;
-                        if x >= sx && x <= sx + 34.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.highlighter.color = col;
-                                if c.sync_colors {
-                                    c.laser.color = col;
-                                    c.annotation.current_color = col;
-                                }
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-                    let custom_x = ix + 8.0 * 46.0 + 4.0;
-                    if x >= custom_x && x <= custom_x + 110.0 {
-                        let init = self.config.lock().map(|c| c.highlighter.color).unwrap_or([1.0, 1.0, 1.0]);
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, init) {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.highlighter.color = new_col;
-                                if c.sync_colors {
-                                    c.laser.color = new_col;
-                                    c.annotation.current_color = new_col;
-                                }
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                        }
-                        return;
-                    }
-                }
-                // Toggle 2: Sync Color
-                if y >= 434.0 && y <= 464.0 && x >= ix && x <= ix + cw {
-                    if let Ok(mut c) = self.config.lock() {
-                        c.sync_colors = !c.sync_colors;
-                        if c.sync_colors {
-                            c.laser.color = c.highlighter.color;
-                            c.annotation.current_color = c.highlighter.color;
-                        }
-                        let _ = c.save();
-                    }
-                    self.notify_change();
+            SettingsTab::Highlighter => self.handle_highlighter_click(x, y),
+            SettingsTab::Laser => self.handle_laser_click(x, y),
+            SettingsTab::Annotation => self.handle_annotation_click(x, y),
+            SettingsTab::Osd => self.handle_osd_click(x, y),
+        }
+    }
+
+    fn handle_highlighter_click(&mut self, x: f32, y: f32) {
+        if rect_contains(make_rect(IX, 124.0, CW, 28.0), x, y) {
+            if let Ok(mut c) = self.config.lock() {
+                c.highlighter.enabled = !c.highlighter.enabled;
+                if c.highlighter.enabled {
+                    c.laser.enabled = false;
                 }
             }
-            SettingsTab::Laser => {
-                let is_synced = self.config.lock().map(|c| c.sync_colors).unwrap_or(false);
-                if !is_synced && y >= 316.0 && y <= 350.0 {
-                    let presets = self.config.lock().map(|c| c.annotation.color_presets.clone()).unwrap_or_default();
-                    for (idx, &col) in presets.iter().enumerate() {
-                        let sx = ix + idx as f32 * 46.0;
-                        if x >= sx && x <= sx + 34.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.laser.color = col;
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-                    let custom_x = ix + 8.0 * 46.0 + 4.0;
-                    if x >= custom_x && x <= custom_x + 110.0 {
-                        let init = self.config.lock().map(|c| c.laser.color).unwrap_or([1.0, 1.0, 1.0]);
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, init) {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.laser.color = new_col;
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                        }
-                    }
+            self.notify_change();
+            return;
+        }
+        let preset_count = self.config.lock().map(|c| c.annotation.color_presets.len()).unwrap_or(0);
+        if let Some(idx) = Self::hit_swatch_index(x, y, IX, 388.0, 32.0, 12.0, preset_count) {
+            if let Ok(mut c) = self.config.lock() {
+                let col = c.annotation.color_presets[idx];
+                c.highlighter.color = col;
+                if c.sync_colors {
+                    c.laser.color = col;
+                    c.annotation.current_color = col;
                 }
             }
-            SettingsTab::Annotation => {
-                // Row 1 side-by-side toggles (y = 120..146)
-                if y >= 116.0 && y <= 146.0 {
-                    if x >= ix && x <= ix + col_w {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.show_toolbar = !c.annotation.show_toolbar;
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                    if x >= col2_x && x <= col2_x + col_w {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.sync_tool_settings = !c.annotation.sync_tool_settings;
-                            let tool_key = c.annotation.selected_tool.clone();
-                            if !c.annotation.sync_tool_settings {
-                                c.annotation.load_tool_settings(&tool_key);
-                            } else {
-                                c.annotation.save_tool_settings(&tool_key);
-                            }
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
+            self.notify_change();
+            return;
+        }
+        if rect_contains(make_rect(IX + 8.0 * 44.0 + 4.0, 388.0, 112.0, 32.0), x, y) {
+            let init = self.config.lock().map(|c| c.highlighter.color).unwrap_or([1.0, 1.0, 1.0]);
+            if let Some(col) = open_system_color_picker(self.hwnd, init) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.highlighter.color = col;
+                    if c.sync_colors {
+                        c.laser.color = col;
+                        c.annotation.current_color = col;
                     }
                 }
-
-                // Font Family Pills (y = 380..406)
-                if y >= 380.0 && y <= 406.0 {
-                    let font_families = ["Segoe UI", "Arial", "Consolas", "Segoe Script", "Times New Roman"];
-                    for (f_idx, &fam) in font_families.iter().enumerate() {
-                        let px = ix + f_idx as f32 * 140.0;
-                        if x >= px && x <= px + 130.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.annotation.font_family = fam.to_string();
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-                }
-
-                // Drawing Color Swatches (right column of Card 2: y = 443..469)
-                let is_synced = self.config.lock().map(|c| c.sync_colors).unwrap_or(false);
-                if !is_synced && y >= 443.0 && y <= 469.0 && x >= col2_x {
-                    let presets = self.config.lock().map(|c| c.annotation.color_presets.clone()).unwrap_or_default();
-                    for (idx, &col) in presets.iter().enumerate() {
-                        let sx = col2_x + idx as f32 * 33.0;
-                        if x >= sx && x <= sx + 26.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.annotation.invert_color = false;
-                                c.annotation.current_color = col;
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-                    if x >= col2_x + 266.0 && x <= col2_x + col_w {
-                        let init = self.config.lock().map(|c| c.annotation.current_color).unwrap_or([1.0, 1.0, 1.0]);
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, init) {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.annotation.invert_color = false;
-                                c.annotation.current_color = new_col;
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                        }
-                        return;
-                    }
-                }
-
-                // Custom Emoji Swatches (y = 538..570)
-                if y >= 538.0 && y <= 570.0 {
-                    let emojis = self.config.lock().map(|c| c.annotation.custom_emojis.clone()).unwrap_or_default();
-                    for (idx, emoji_char) in emojis.iter().enumerate().take(9) {
-                        let ex = ix + idx as f32 * 39.0;
-                        if x >= ex && x <= ex + 32.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.annotation.selected_emoji = emoji_char.clone();
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-                    // + Add Emoji button (x = 530..626, y = 540..568)
-                    if x >= 530.0 && x <= 626.0 && y >= 540.0 && y <= 568.0 {
-                        self.add_emoji_from_input();
-                        return;
-                    }
-                }
-
-                // Style & Silhouette Options (y = 590..618)
-                if y >= 590.0 && y <= 618.0 {
-                    if x >= ix + 48.0 && x <= ix + 180.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.emoji_style = "flat".to_string();
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                    if x >= ix + 188.0 && x <= ix + 286.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.emoji_style = "color".to_string();
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                    let sil_x = ix + 318.0;
-                    if x >= sil_x + 76.0 && x <= sil_x + 150.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.emoji_filled = true;
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                    if x >= sil_x + 158.0 && x <= sil_x + 278.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.annotation.emoji_filled = false;
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
+                self.notify_change();
+            }
+            return;
+        }
+        if rect_contains(make_rect(IX, 436.0, CW, 28.0), x, y) {
+            if let Ok(mut c) = self.config.lock() {
+                c.sync_colors = !c.sync_colors;
+                if c.sync_colors {
+                    c.laser.color = c.highlighter.color;
+                    c.annotation.current_color = c.highlighter.color;
                 }
             }
-            SettingsTab::Osd => {
-                // Toggle: Enable OSD (y = 120..146)
-                if y >= 116.0 && y <= 146.0 && x >= ix && x <= ix + cw {
-                    if let Ok(mut c) = self.config.lock() {
-                        c.osd.enabled = !c.osd.enabled;
-                        let _ = c.save();
-                    }
-                    self.notify_change();
-                    return;
+            self.notify_change();
+        }
+    }
+
+    fn handle_laser_click(&mut self, x: f32, y: f32) {
+        let (is_synced, preset_count, init_col) = self
+            .config
+            .lock()
+            .map(|c| (c.sync_colors, c.annotation.color_presets.len(), c.laser.color))
+            .unwrap_or((true, 0, [1.0, 1.0, 1.0]));
+        if is_synced {
+            return;
+        }
+        if let Some(idx) = Self::hit_swatch_index(x, y, IX, 320.0, 32.0, 12.0, preset_count) {
+            if let Ok(mut c) = self.config.lock() {
+                c.laser.color = c.annotation.color_presets[idx];
+            }
+            self.notify_change();
+            return;
+        }
+        if rect_contains(make_rect(IX + 8.0 * 44.0 + 4.0, 320.0, 112.0, 32.0), x, y) {
+            if let Some(col) = open_system_color_picker(self.hwnd, init_col) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.laser.color = col;
                 }
-
-                // Background Color Swatches (y = 356..388)
-                if y >= 356.0 && y <= 388.0 {
-                    let presets = self.config.lock().map(|c| c.annotation.color_presets.clone()).unwrap_or_default();
-                    let mut all_swatches = Vec::with_capacity(1 + presets.len());
-                    all_swatches.push([0.08f32, 0.08, 0.10]);
-                    all_swatches.extend_from_slice(&presets);
-
-                    for (idx, &col) in all_swatches.iter().enumerate() {
-                        let sx = ix + idx as f32 * 42.0;
-                        if x >= sx && x <= sx + 32.0 {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.osd.bg_color[0] = col[0];
-                                c.osd.bg_color[1] = col[1];
-                                c.osd.bg_color[2] = col[2];
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                            return;
-                        }
-                    }
-
-                    let custom_x = ix + all_swatches.len() as f32 * 42.0 + 6.0;
-                    if x >= custom_x && x <= custom_x + 124.0 {
-                        let init = self
-                            .config
-                            .lock()
-                            .map(|c| [c.osd.bg_color[0], c.osd.bg_color[1], c.osd.bg_color[2]])
-                            .unwrap_or([0.08, 0.08, 0.10]);
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, init) {
-                            if let Ok(mut c) = self.config.lock() {
-                                c.osd.bg_color[0] = new_col[0];
-                                c.osd.bg_color[1] = new_col[1];
-                                c.osd.bg_color[2] = new_col[2];
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                        }
-                        return;
-                    }
-                }
-
-                // 3x3 Screen Position Grid (x = 44..338, y = 454..574)
-                for (idx, (key, _)) in OSD_POSITIONS.iter().enumerate() {
-                    let col = (idx % 3) as f32;
-                    let row = (idx / 3) as f32;
-                    let px = ix + col * 100.0;
-                    let py = 454.0 + row * 42.0;
-                    if x >= px && x <= px + 94.0 && y >= py && y <= py + 36.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.osd.position = (*key).to_string();
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                }
-
-                // Target Monitor Pills (right_x = 368, y = 502..)
-                let monitor_items = Self::build_monitor_options();
-                for (idx, (key, _)) in monitor_items.iter().enumerate().take(6) {
-                    let col = (idx % 2) as f32;
-                    let row = (idx / 2) as f32;
-                    let mx = 368.0 + col * 189.0;
-                    let my = 502.0 + row * 40.0;
-                    if x >= mx && x <= mx + 179.0 && y >= my && y <= my + 32.0 {
-                        if let Ok(mut c) = self.config.lock() {
-                            c.osd.monitor = key.clone();
-                            let _ = c.save();
-                        }
-                        self.notify_change();
-                        return;
-                    }
-                }
+                self.notify_change();
             }
         }
     }
 
-    pub fn handle_mouse_move(&mut self, x: f32) {
+    fn handle_annotation_click(&mut self, x: f32, y: f32) {
+        if (120.0..=150.0).contains(&y) {
+            if (IX..=IX + COL_W).contains(&x) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.annotation.show_toolbar = !c.annotation.show_toolbar;
+                }
+                self.notify_change();
+                return;
+            }
+            if (COL2_X..=COL2_X + COL_W).contains(&x) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.annotation.sync_tool_settings = !c.annotation.sync_tool_settings;
+                    let tool_key = c.annotation.selected_tool.clone();
+                    if !c.annotation.sync_tool_settings {
+                        c.annotation.load_tool_settings(&tool_key);
+                    } else {
+                        c.annotation.save_tool_settings(&tool_key);
+                    }
+                }
+                self.notify_change();
+                return;
+            }
+        }
+
+        for (f_idx, &fam) in FONT_FAMILIES.iter().enumerate() {
+            if rect_contains(make_rect(IX + f_idx as f32 * 140.0, 380.0, 132.0, 28.0), x, y) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.annotation.font_family = fam.to_string();
+                }
+                self.notify_change();
+                return;
+            }
+        }
+
+        let (is_synced, preset_count, init_col) = self
+            .config
+            .lock()
+            .map(|c| (c.sync_colors, c.annotation.color_presets.len(), c.annotation.current_color))
+            .unwrap_or((true, 0, [1.0, 1.0, 1.0]));
+        if !is_synced {
+            if let Some(idx) = Self::hit_swatch_index(x, y, COL2_X, 444.0, 26.0, 7.0, preset_count) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.annotation.invert_color = false;
+                    c.annotation.current_color = c.annotation.color_presets[idx];
+                }
+                self.notify_change();
+                return;
+            }
+            if rect_contains(make_rect(COL2_X + 264.0, 444.0, 72.0, 26.0), x, y) {
+                if let Some(col) = open_system_color_picker(self.hwnd, init_col) {
+                    if let Ok(mut c) = self.config.lock() {
+                        c.annotation.invert_color = false;
+                        c.annotation.current_color = col;
+                    }
+                    self.notify_change();
+                }
+                return;
+            }
+        }
+
+        let emoji_count = self.config.lock().map(|c| c.annotation.custom_emojis.len().min(9)).unwrap_or(0);
+        if let Some(idx) = Self::hit_swatch_index(x, y, IX, EMOJI_ROW_Y, EMOJI_SLOT_SIZE, EMOJI_SLOT_GAP, emoji_count) {
+            if let Ok(mut c) = self.config.lock() {
+                c.annotation.selected_emoji = c.annotation.custom_emojis[idx].clone();
+            }
+            self.notify_change();
+            return;
+        }
+        if rect_contains(make_rect(ADD_EMOJI_X, EMOJI_ROW_Y + 2.0, ADD_EMOJI_W, 28.0), x, y) {
+            self.add_emoji_from_input();
+            return;
+        }
+
+        for &(mode, _, bx, bw) in &EMOJI_STYLE_BTNS {
+            if rect_contains(make_rect(bx, EMOJI_STYLE_Y, bw, EMOJI_STYLE_H), x, y) {
+                let (style, filled) = mode.to_config_pair();
+                if let Ok(mut c) = self.config.lock() {
+                    c.annotation.emoji_style = style.to_string();
+                    c.annotation.emoji_filled = filled;
+                }
+                self.notify_change();
+                return;
+            }
+        }
+    }
+
+    fn handle_osd_click(&mut self, x: f32, y: f32) {
+        if rect_contains(make_rect(IX, 120.0, CW, 28.0), x, y) {
+            if let Ok(mut c) = self.config.lock() {
+                c.osd.enabled = !c.osd.enabled;
+            }
+            self.notify_change();
+            return;
+        }
+
+        let preset_count = self.config.lock().map(|c| c.annotation.color_presets.len()).unwrap_or(0);
+        let swatch_count = 1 + preset_count;
+        if let Some(slot) = Self::hit_swatch_index(x, y, IX, 360.0, 32.0, 8.0, swatch_count) {
+            if let Ok(mut c) = self.config.lock() {
+                let col = if slot == 0 {
+                    OSD_DEFAULT_BG_RGB
+                } else {
+                    c.annotation.color_presets[slot - 1]
+                };
+                c.osd.bg_color[0] = col[0];
+                c.osd.bg_color[1] = col[1];
+                c.osd.bg_color[2] = col[2];
+            }
+            self.notify_change();
+            return;
+        }
+        if rect_contains(make_rect(IX + swatch_count as f32 * 40.0 + 8.0, 360.0, 116.0, 32.0), x, y) {
+            let init = self
+                .config
+                .lock()
+                .map(|c| [c.osd.bg_color[0], c.osd.bg_color[1], c.osd.bg_color[2]])
+                .unwrap_or(OSD_DEFAULT_BG_RGB);
+            if let Some(col) = open_system_color_picker(self.hwnd, init) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.osd.bg_color[0] = col[0];
+                    c.osd.bg_color[1] = col[1];
+                    c.osd.bg_color[2] = col[2];
+                }
+                self.notify_change();
+            }
+            return;
+        }
+
+        for (idx, (key, _)) in OSD_POSITIONS.iter().enumerate() {
+            let col = (idx % 3) as f32;
+            let row = (idx / 3) as f32;
+            if rect_contains(make_rect(IX + col * 100.0, 460.0 + row * 40.0, 92.0, 32.0), x, y) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.osd.position = (*key).to_string();
+                }
+                self.notify_change();
+                return;
+            }
+        }
+
+        for (idx, (key, _)) in self.cached_monitors.clone().into_iter().enumerate().take(6) {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            if rect_contains(make_rect(368.0 + col * 188.0, 504.0 + row * 40.0, 180.0, 32.0), x, y) {
+                if let Ok(mut c) = self.config.lock() {
+                    c.osd.monitor = key;
+                }
+                self.notify_change();
+                return;
+            }
+        }
+    }
+
+    pub fn handle_mouse_move(&mut self, x: f32, y: f32) {
         if let Some(slider_id) = self.is_dragging_slider {
             for sp in Self::tab_sliders(self.active_tab) {
                 if sp.id == slider_id {
@@ -1998,144 +2329,88 @@ impl SettingsWindow {
                     break;
                 }
             }
+            return;
+        }
+
+        let new_hover = self.hit_test_hover(x, y);
+        if new_hover != self.hover_target {
+            self.hover_target = new_hover;
+            self.trigger_repaint();
         }
     }
 
     pub fn handle_right_click(&mut self, x: f32, y: f32) {
-        let ix = 44.0;
-        let col2_x = ix + 358.0;
+        let (is_synced, presets) = self
+            .config
+            .lock()
+            .map(|c| (c.sync_colors, c.annotation.color_presets.clone()))
+            .unwrap_or((true, Vec::new()));
 
-        match self.active_tab {
-            SettingsTab::Highlighter => {
-                if y >= 386.0 && y <= 420.0 {
-                    let target = {
-                        let Ok(guard) = self.config.lock() else { return };
-                        guard.annotation.color_presets.iter().enumerate().find_map(|(idx, &col)| {
-                            let sx = ix + idx as f32 * 46.0;
-                            (x >= sx && x <= sx + 34.0).then_some((col, idx))
-                        })
-                    };
-                    if let Some((swatch_col, idx)) = target {
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, swatch_col) {
-                            if let Ok(mut c) = self.config.lock() {
-                                if idx < c.annotation.color_presets.len() {
-                                    c.annotation.color_presets[idx] = new_col;
-                                }
-                                c.highlighter.color = new_col;
-                                if c.sync_colors {
-                                    c.laser.color = new_col;
-                                    c.annotation.current_color = new_col;
-                                }
-                                let _ = c.save();
-                            }
-                            self.notify_change();
-                        }
+        type ApplySwatchFn = fn(&mut AppConfig, [f32; 3]);
+        let (preset_idx, apply_fn): (Option<usize>, ApplySwatchFn) = match self.active_tab {
+            SettingsTab::Highlighter => (
+                Self::hit_swatch_index(x, y, IX, 388.0, 32.0, 12.0, presets.len()),
+                |c, col| {
+                    c.highlighter.color = col;
+                    if c.sync_colors {
+                        c.laser.color = col;
+                        c.annotation.current_color = col;
                     }
-                }
-            }
-            SettingsTab::Laser => {
-                if y >= 316.0 && y <= 350.0 {
-                    let (target, is_synced) = {
-                        let Ok(guard) = self.config.lock() else { return };
-                        let found = guard.annotation.color_presets.iter().enumerate().find_map(|(idx, &col)| {
-                            let sx = ix + idx as f32 * 46.0;
-                            (x >= sx && x <= sx + 34.0).then_some((col, idx))
-                        });
-                        (found, guard.sync_colors)
-                    };
-                    if !is_synced {
-                        if let Some((swatch_col, idx)) = target {
-                            if let Some(new_col) = open_system_color_picker(self.hwnd, swatch_col) {
-                                if let Ok(mut c) = self.config.lock() {
-                                    if idx < c.annotation.color_presets.len() {
-                                        c.annotation.color_presets[idx] = new_col;
-                                    }
-                                    c.laser.color = new_col;
-                                    let _ = c.save();
-                                }
-                                self.notify_change();
-                            }
-                        }
-                    }
-                }
-            }
+                },
+            ),
+            SettingsTab::Laser if !is_synced => (
+                Self::hit_swatch_index(x, y, IX, 320.0, 32.0, 12.0, presets.len()),
+                |c, col| c.laser.color = col,
+            ),
             SettingsTab::Annotation => {
-                if y >= 443.0 && y <= 469.0 {
-                    let (target, is_synced) = {
-                        let Ok(guard) = self.config.lock() else { return };
-                        let found = guard.annotation.color_presets.iter().enumerate().find_map(|(idx, &col)| {
-                            let sx = col2_x + idx as f32 * 33.0;
-                            (x >= sx && x <= sx + 26.0).then_some((col, idx))
-                        });
-                        (found, guard.sync_colors)
-                    };
-                    if !is_synced {
-                        if let Some((swatch_col, idx)) = target {
-                            if let Some(new_col) = open_system_color_picker(self.hwnd, swatch_col) {
-                                if let Ok(mut c) = self.config.lock() {
-                                    if idx < c.annotation.color_presets.len() {
-                                        c.annotation.color_presets[idx] = new_col;
-                                    }
-                                    c.annotation.invert_color = false;
-                                    c.annotation.current_color = new_col;
-                                    let _ = c.save();
-                                }
-                                self.notify_change();
-                            }
-                        }
-                    }
-                    return;
-                }
-
-                // Right-click custom emoji slot to delete
-                if y >= 538.0 && y <= 570.0 {
-                    let target_idx = if let Ok(c) = self.config.lock() {
-                        (0..c.annotation.custom_emojis.len().min(9)).find(|&idx| {
-                            let ex = ix + idx as f32 * 39.0;
-                            x >= ex && x <= ex + 32.0
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(idx) = target_idx {
-                        if let Ok(mut c) = self.config.lock() {
-                            if c.annotation.custom_emojis.len() > 1 && idx < c.annotation.custom_emojis.len() {
-                                let removed = c.annotation.custom_emojis.remove(idx);
-                                if c.annotation.selected_emoji == removed {
-                                    c.annotation.selected_emoji = c.annotation.custom_emojis[0].clone();
-                                }
-                                let _ = c.save();
-                            }
-                        }
-                        self.notify_change();
-                    }
-                }
-            }
-            SettingsTab::Osd => {
-                // Right-click OSD preset swatch (idx 1..=8) to customize preset + OSD bg color
-                if y >= 356.0 && y <= 388.0 {
-                    let target = {
-                        let Ok(guard) = self.config.lock() else { return };
-                        (1..=guard.annotation.color_presets.len()).find_map(|slot| {
-                            let sx = ix + slot as f32 * 42.0;
-                            (x >= sx && x <= sx + 32.0).then_some((guard.annotation.color_presets[slot - 1], slot - 1))
-                        })
-                    };
-                    if let Some((swatch_col, preset_idx)) = target {
-                        if let Some(new_col) = open_system_color_picker(self.hwnd, swatch_col) {
+                if !is_synced {
+                    if let Some(idx) = Self::hit_swatch_index(x, y, COL2_X, 444.0, 26.0, 7.0, presets.len()) {
+                        if let Some(new_col) = open_system_color_picker(self.hwnd, presets[idx]) {
                             if let Ok(mut c) = self.config.lock() {
-                                if preset_idx < c.annotation.color_presets.len() {
-                                    c.annotation.color_presets[preset_idx] = new_col;
-                                }
-                                c.osd.bg_color[0] = new_col[0];
-                                c.osd.bg_color[1] = new_col[1];
-                                c.osd.bg_color[2] = new_col[2];
-                                let _ = c.save();
+                                c.annotation.color_presets[idx] = new_col;
+                                c.annotation.invert_color = false;
+                                c.annotation.current_color = new_col;
                             }
                             self.notify_change();
                         }
+                        return;
                     }
                 }
+                let emoji_count = self.config.lock().map(|c| c.annotation.custom_emojis.len().min(9)).unwrap_or(0);
+                if let Some(idx) = Self::hit_swatch_index(x, y, IX, EMOJI_ROW_Y, EMOJI_SLOT_SIZE, EMOJI_SLOT_GAP, emoji_count) {
+                    if let Ok(mut c) = self.config.lock() {
+                        if c.annotation.custom_emojis.len() > 1 && idx < c.annotation.custom_emojis.len() {
+                            let removed = c.annotation.custom_emojis.remove(idx);
+                            if c.annotation.selected_emoji == removed {
+                                c.annotation.selected_emoji = c.annotation.custom_emojis[0].clone();
+                            }
+                        }
+                    }
+                    self.notify_change();
+                }
+                return;
+            }
+            SettingsTab::Osd => (
+                Self::hit_swatch_index(x, y, IX, 360.0, 32.0, 8.0, 1 + presets.len())
+                    .and_then(|slot| (slot > 0).then_some(slot - 1)),
+                |c, col| {
+                    c.osd.bg_color[0] = col[0];
+                    c.osd.bg_color[1] = col[1];
+                    c.osd.bg_color[2] = col[2];
+                },
+            ),
+            _ => return,
+        };
+
+        if let Some(idx) = preset_idx {
+            if let Some(new_col) = open_system_color_picker(self.hwnd, presets[idx]) {
+                if let Ok(mut c) = self.config.lock() {
+                    if idx < c.annotation.color_presets.len() {
+                        c.annotation.color_presets[idx] = new_col;
+                    }
+                    apply_fn(&mut c, new_col);
+                }
+                self.notify_change();
             }
         }
     }
@@ -2149,13 +2424,12 @@ impl SettingsWindow {
         if let Ok(mut c) = self.config.lock() {
             if let Some(spec) = Self::slider_spec(id, &c) {
                 let mut val = spec.min + frac * (spec.max - spec.min);
-                if spec.decimals == 0 {
-                    val = val.round();
+                val = if spec.decimals == 0 {
+                    val.round()
                 } else {
-                    val = (val * 10.0).round() / 10.0;
-                }
+                    (val * 10.0).round() / 10.0
+                };
                 Self::set_slider_value(id, &mut c, val);
-                let _ = c.save();
             }
         }
         self.notify_change();
@@ -2176,7 +2450,12 @@ impl SettingsWindow {
     }
 }
 
-unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn settings_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     #[allow(static_mut_refs)]
     let settings = match SETTINGS_INSTANCE {
         Some(ref mut s) => s,
@@ -2188,21 +2467,31 @@ unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
 
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as _);
-            let _ = SetTextColor(hdc, COLORREF(0x00F0EAE4));
-            let _ = SetBkColor(hdc, COLORREF(0x001B1412));
-            static mut DARK_BRUSH: HBRUSH = HBRUSH(std::ptr::null_mut());
-            if DARK_BRUSH.0.is_null() {
-                DARK_BRUSH = CreateSolidBrush(COLORREF(0x001B1412));
-            }
-            LRESULT(DARK_BRUSH.0 as _)
+            let _ = SetTextColor(hdc, COLORREF(settings.edit_text_colorref));
+            let _ = SetBkColor(hdc, COLORREF(settings.edit_bg_colorref));
+            LRESULT(settings.edit_bg_brush.0 as _)
         }
 
         WM_COMMAND => {
-            let ctrl_id = (wparam.0 & 0xFFFF) as usize;
+            let ctrl_id = wparam.0 & 0xFFFF;
             let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
             if ctrl_id == CTRL_EDIT_SLIDER && notify_code == EN_KILLFOCUS {
                 settings.commit_slider_edit();
             }
+            LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE => {
+            settings.cached_monitors = SettingsWindow::build_monitor_options();
+            if settings.active_tab == SettingsTab::Osd {
+                settings.trigger_repaint();
+            }
+            LRESULT(0)
+        }
+
+        WM_SIZE => {
+            let _ = settings.create_render_target();
+            settings.update_tab_visibility();
             LRESULT(0)
         }
 
@@ -2231,7 +2520,8 @@ unsafe extern "system" fn settings_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM,
 
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            settings.handle_mouse_move(x);
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            settings.handle_mouse_move(x, y);
             LRESULT(0)
         }
 
@@ -2290,8 +2580,10 @@ mod tests {
 
     #[test]
     fn test_swatch_sync_logic() {
-        let mut cfg = AppConfig::default();
-        cfg.sync_colors = true;
+        let mut cfg = AppConfig {
+            sync_colors: true,
+            ..Default::default()
+        };
 
         let new_col = [0.15, 0.85, 0.95];
         cfg.annotation.color_presets[0] = new_col;
@@ -2332,7 +2624,7 @@ mod tests {
     fn test_custom_emojis_cap_and_delete() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.annotation.custom_emojis.len(), 9);
-        assert!(!(cfg.annotation.custom_emojis.len() < 9));
+        assert!(cfg.annotation.custom_emojis.len() >= 9);
 
         let removed = cfg.annotation.custom_emojis.remove(2);
         assert_eq!(cfg.annotation.custom_emojis.len(), 8);
@@ -2383,6 +2675,17 @@ mod tests {
         assert_eq!(saved_cfg.annotation.dash_length, 5.0);
         assert_eq!(working_cfg.annotation.dash_length, 5.0);
         assert!(!has_unapplied_changes);
+    }
+
+    #[test]
+    fn test_emoji_style_mode_mapping() {
+        for mode in [EmojiStyleMode::Color, EmojiStyleMode::Flat, EmojiStyleMode::Outlined] {
+            let (style, filled) = mode.to_config_pair();
+            assert_eq!(EmojiStyleMode::from_config(style, filled), mode);
+        }
+        assert_eq!(EmojiStyleMode::from_config("color", false), EmojiStyleMode::Color);
+        assert_eq!(EmojiStyleMode::from_config("flat", true), EmojiStyleMode::Flat);
+        assert_eq!(EmojiStyleMode::from_config("flat", false), EmojiStyleMode::Outlined);
     }
 
     #[test]

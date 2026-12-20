@@ -75,14 +75,16 @@ impl TrayIcon {
             tip[i] = c;
         }
 
-        let mut nid = NOTIFYICONDATAW::default();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
-        nid.uID = 1;
-        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = hicon;
-        nid.szTip = tip;
+        let nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: WM_TRAYICON,
+            hIcon: hicon,
+            szTip: tip,
+            ..Default::default()
+        };
 
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
@@ -116,6 +118,7 @@ impl TrayIcon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn show_context_menu(
         &self,
         is_drawing: bool,
@@ -304,7 +307,7 @@ pub fn create_squircle_tray_icon(mode: TrayMode) -> HICON {
                     1.0
                 };
 
-                let is_border = dist >= 0.78 && dist <= 1.02;
+                let is_border = (0.78..=1.02).contains(&dist);
 
                 match mode {
                     TrayMode::Highlighter => {
@@ -332,7 +335,7 @@ pub fn create_squircle_tray_icon(mode: TrayMode) -> HICON {
                                 bgra[idx + 1] = 250;
                                 bgra[idx + 2] = 255;
                                 bgra[idx + 3] = 255;
-                            } else if (r >= 5.5 && r <= 8.8) && (
+                            } else if (5.5..=8.8).contains(&r) && (
                                 dx.abs() <= 1.2 || dy.abs() <= 1.2 || ((dx.abs() - dy.abs()).abs() <= 1.2)
                             ) {
                                 // 8 Sunbeams
@@ -358,13 +361,13 @@ pub fn create_squircle_tray_icon(mode: TrayMode) -> HICON {
                             bgra[idx + 3] = (245.0 * alpha) as u8;
 
                             // Glyph: Feather Zap / Lightning Bolt
-                            let is_zap = if y >= 7 && y <= 15 {
+                            let is_zap = if (7..=15).contains(&y) {
                                 let t = (y - 7) as f32 / 8.0;
                                 let center_x = 16.5 - t * 5.5;
                                 (x as f32 - center_x).abs() <= 1.6
                             } else if y == 16 {
-                                x >= 11 && x <= 20
-                            } else if y >= 17 && y <= 24 {
+                                (11..=20).contains(&x)
+                            } else if (17..=24).contains(&y) {
                                 let t = (y - 17) as f32 / 7.0;
                                 let center_x = 19.5 - t * 5.5;
                                 (x as f32 - center_x).abs() <= 1.6
@@ -395,10 +398,10 @@ pub fn create_squircle_tray_icon(mode: TrayMode) -> HICON {
                             bgra[idx + 3] = (245.0 * alpha) as u8;
 
                             // Glyph: Feather Edit-2 Drawing Pencil
-                            let along = ((x as f32 - 9.0) + (22.0 - y as f32)) / 1.4142;
-                            let perp = (((x as f32 - 9.0) - (22.0 - y as f32)) / 1.4142).abs();
+                            let along = ((x as f32 - 9.0) + (22.0 - y as f32)) / std::f32::consts::SQRT_2;
+                            let perp = (((x as f32 - 9.0) - (22.0 - y as f32)) / std::f32::consts::SQRT_2).abs();
 
-                            if along >= 0.0 && along <= 18.0 && perp <= 2.2 {
+                            if (0.0..=18.0).contains(&along) && perp <= 2.2 {
                                 if along < 3.2 {
                                     // Lead tip
                                     bgra[idx] = 30; bgra[idx + 1] = 30; bgra[idx + 2] = 35; bgra[idx + 3] = 255;

@@ -4,6 +4,27 @@ All notable changes to **ScreenTools** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v0.13.0] - 2026-12-20
+### Added
+- **Shared Futuristic Snipped-Rectangle UI Theme (`src/ui_theme.rs`)**:
+  - Introduced reusable top-right and bottom-left chamfered (45° snipped) rectangle geometry across buttons, sliders, tabs, switches, flyouts, color swatches, value boxes, and cards in both the floating drawing panel and Settings window.
+  - Added dual UI theme palettes (`AppConfig::ui_theme`): default **Amber Navy** (`#0E1733` deep navy ramp + `#F98603` amber accent) and **Monochrome** (black & white), switchable via a split-diagonal icon button placed just before **Reset defaults** in Settings (updates both Settings and floating drawing panel live).
+  - Added a reusable Direct2D `BrushCache`, cached floating toolbar icon geometries (`Burn`, `Undo`, `Redo`, `Eye`), and cached OSD text-width measurements.
+### Changed
+- **Cleaner Emoji Stamps Settings Section**:
+  - Replaced the separate **Style** (`Flat (single)` / `Multicolor`) and **Silhouette** (`Filled` / `Hollow outline`) toggles with three clear **Stamp style** buttons: **Color**, **Flat**, and **Outlined**.
+  - Updated all 9 emoji stamp tiles directly to preview **Color**, **Flat**, or **Outlined** live (with a light backing plate automatically when a dark drawing color is selected for monochrome styles) alongside a concise one-line mode note.
+- **Unslopped Interface Copy, Icons & Typography**:
+  - Removed emoji decorators from floating toolbar slider labels (`Soft`, `Opac`, `Size` with right-aligned tabular `%`) and Settings color headings (`color_names::get_color_name`).
+  - Replaced unicode flyout arrows (`▾`) and footer status glyphs (`●`, `✓`) with crisp geometric vector carets, diamonds, and checkmarks.
+  - Standardized 4px spacing alignment, sentence-case labels, and regular font weight on all slider names, toggles, tabs, pills, and numeric readouts.
+- **Performance & Code Cleanup**:
+  - Removed synchronous config disk writes during Settings slider drags and control clicks (Settings now persists cleanly once on **Apply**).
+  - Cached enumerated monitors in Settings (refreshed on open, OSD tab selection, and `WM_DISPLAYCHANGE`) and stopped calling `update_tab_visibility()` inside `WM_PAINT`.
+  - Gated `WM_TIMER` OSD repaints so static badges no longer trigger 30 FPS redraws during their stay duration.
+  - Optimized live effect backdrop uploads in `D2DRenderer::refresh_live_effect_backdrop` to upload only the changed dirty row span to the GPU.
+  - Properly managed and freed Win32 `HBRUSH`/`HFONT` resources in `SettingsWindow::drop` and resolved Clippy errors/warnings across `src/`.
+
 ## [v0.12.0] - 2026-11-12
 ### Added
 - **Single-Instance Enforcement & Persistent Config Path**:

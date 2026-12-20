@@ -74,8 +74,8 @@ pub fn create_pen_cursor() -> Option<HCURSOR> {
                 let idx = (y * size + x) * 4;
 
                 // Diagonal geometry: line along x = y
-                let along = (x as f32 + y as f32) / 1.4142;
-                let perp = ((x as f32 - y as f32) / 1.4142).abs();
+                let along = (x as f32 + y as f32) / std::f32::consts::SQRT_2;
+                let perp = ((x as f32 - y as f32) / std::f32::consts::SQRT_2).abs();
 
                 // 1. Sharp Tip Lead (Hotspot at 0, 0)
                 if (x == 0 && y == 0) || (x == 1 && y == 0) || (x == 0 && y == 1) {
@@ -86,7 +86,7 @@ pub fn create_pen_cursor() -> Option<HCURSOR> {
                     continue;
                 }
 
-                if along >= 1.0 && along < 6.5 {
+                if (1.0..6.5).contains(&along) {
                     let cone_half_w = 0.5 + along * 0.45;
                     if perp <= cone_half_w {
                         if perp >= cone_half_w - 0.75 {
@@ -104,7 +104,7 @@ pub fn create_pen_cursor() -> Option<HCURSOR> {
                             }
                         }
                     }
-                } else if along >= 6.5 && along < 23.5 {
+                } else if (6.5..23.5).contains(&along) {
                     // Hexagonal Pencil Barrel
                     let body_w = 3.3;
                     if perp <= body_w {
@@ -126,13 +126,13 @@ pub fn create_pen_cursor() -> Option<HCURSOR> {
                             }
                         }
                     }
-                } else if along >= 23.5 && along < 26.5 {
+                } else if (23.5..26.5).contains(&along) {
                     // Metallic Ferrule Band
                     let ferr_w = 3.4;
                     if perp <= ferr_w {
                         if perp >= ferr_w - 0.75 {
                             bgra[idx] = 35; bgra[idx + 1] = 35; bgra[idx + 2] = 40; bgra[idx + 3] = 255;
-                        } else if along >= 24.8 && along <= 25.3 {
+                        } else if (24.8..=25.3).contains(&along) {
                             // Dark metallic rib groove
                             bgra[idx] = 140; bgra[idx + 1] = 145; bgra[idx + 2] = 150; bgra[idx + 3] = 255;
                         } else {
@@ -140,7 +140,7 @@ pub fn create_pen_cursor() -> Option<HCURSOR> {
                             bgra[idx] = 205; bgra[idx + 1] = 200; bgra[idx + 2] = 195; bgra[idx + 3] = 255;
                         }
                     }
-                } else if along >= 26.5 && along <= 30.5 {
+                } else if (26.5..=30.5).contains(&along) {
                     // Pink Rubber Eraser Tip
                     let r_max = 3.3 - (along - 26.5) * 0.35;
                     if perp <= r_max {
@@ -177,11 +177,11 @@ pub fn create_eraser_cursor() -> Option<HCURSOR> {
                 // Axis along eraser: t = (x - y)
                 // Axis perpendicular: p = (x + y - 31.0)
                 let t = x as f32 - y as f32; // ranges from ~ -23 to +21
-                let p = ((x as f32 + y as f32) - 31.0) / 1.4142;
+                let p = ((x as f32 + y as f32) - 31.0) / std::f32::consts::SQRT_2;
 
                 let half_h = 5.2;
 
-                if t >= -22.0 && t <= 20.0 && p.abs() <= half_h {
+                if (-22.0..=20.0).contains(&t) && p.abs() <= half_h {
                     if p.abs() >= half_h - 0.85 || t <= -21.2 || t >= 19.2 {
                         // Crisp dark outer border
                         bgra[idx] = 30; bgra[idx + 1] = 30; bgra[idx + 2] = 35; bgra[idx + 3] = 255;
@@ -197,12 +197,12 @@ pub fn create_eraser_cursor() -> Option<HCURSOR> {
                             // Main face: vibrant pink
                             bgra[idx] = 145; bgra[idx + 1] = 120; bgra[idx + 2] = 245; bgra[idx + 3] = 255;
                         }
-                    } else if t >= -1.0 && t < 1.0 {
+                    } else if (-1.0..1.0).contains(&t) {
                         // Sleeve border line
                         bgra[idx] = 40; bgra[idx + 1] = 40; bgra[idx + 2] = 45; bgra[idx + 3] = 255;
                     } else {
                         // Paper protective sleeve (White with blue accent stripe)
-                        if t >= 7.0 && t <= 11.0 {
+                        if (7.0..=11.0).contains(&t) {
                             // Blue brand accent stripe
                             bgra[idx] = 215; bgra[idx + 1] = 115; bgra[idx + 2] = 50; bgra[idx + 3] = 255;
                         } else if p < -1.0 {
